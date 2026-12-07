@@ -4,12 +4,21 @@
     "name": "saldanaj97"
   },
   "description": "Claude Code plugins: a software factory that learns your preferences, a PR quiz gate so you understand the code your agents write, and a TypeScript 7 native language server.",
+  "allowCrossMarketplaceDependenciesOn": [
+    "parallel-agent-skills"
+  ],
   "plugins": [
     {
       "name": "agent-factory",
       "source": "./plugins/agent-factory",
       "description": "A chief, six leads and their workers that take work to an open pull request or a finished draft, and learn your preferences as they go.",
-      "category": "productivity"
+      "category": "productivity",
+      "dependencies": [
+        {
+          "name": "parallel",
+          "marketplace": "parallel-agent-skills"
+        }
+      ]
     },
     {
       "name": "repo-knowledge-builder",
