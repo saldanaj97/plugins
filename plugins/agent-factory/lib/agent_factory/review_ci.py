@@ -469,6 +469,46 @@ def new_side_lines(diff_text) -> dict:
     return out
 
 
+def diff_positions(diff_text) -> dict:
+    """{line number in the diff text: (path, new-file line)} for each added or context line of a hunk."""
+    out, path, new = {}, None, None
+    for i, raw in enumerate((diff_text or "").splitlines(), 1):
+        if raw.startswith("diff --git "):
+            a, b = rp._git_header_paths(raw)
+            path, new = b or a, None
+            continue
+        if new is None and raw.startswith("+++ ") and path is not None:
+            p = raw[4:].strip()
+            if p != "/dev/null":
+                q = rp._unquote(p)
+                path = q[2:] if q.startswith("b/") else q
+            continue
+        m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
+        if m and path is not None:
+            new = int(m.group(1))
+            continue
+        if new is None:
+            continue
+        if raw.startswith(("+", " ")):
+            out[i] = (path, new)
+            new += 1
+    return out
+
+
+def fix_lines(findings, diff_text) -> int:
+    """Models often give a finding's position in pr.diff instead of its file line. When a finding's line isn't
+    one the diff shows for its file but is a diff position on that same file, use the file line. Returns how many
+    were moved."""
+    valid, pos, moved = new_side_lines(diff_text), diff_positions(diff_text), 0
+    for f in findings:
+        if f["line"] and f["line"] not in valid.get(f["path"], ()):
+            hit = pos.get(f["line"])
+            if hit and hit[0] == f["path"]:
+                f["line"] = hit[1]
+                moved += 1
+    return moved
+
+
 def _git_patch_paths(patch):
     """The paths git itself would touch with this patch (`git apply --numstat`), or None when git can't read it.
     Header lines alone can lie: a traditional `---`/`+++` section, or `---` lines naming another file than the
@@ -905,6 +945,8 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
     # Findings describe this head. A fix the review made was not applied to it (a pushed fix makes a new head), so
     # every finding counts as open here, whatever the review said it fixed.
     findings = [{**f, "fix_not_applied": f["fixed"], "fixed": False} for f in rev["findings"]]
+    fix_lines(findings, diff)
+    fix_lines(rev["security"]["findings"], diff)
     # The security review (decision 12): needed by this floor, whatever the artifact says; its findings are concerns.
     sec = rev["security"]
     sec["needed"] = security_needed(report)
