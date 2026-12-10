@@ -886,9 +886,14 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
 
 
 def unmark(repo, number, gh=None) -> str:
-    """After a failed CI merge: take the af:auto-merged label off again."""
+    """After a failed CI merge: take the af:auto-merged label off again, unless the PR did merge (a merge command
+    can fail after GitHub merged it), so the tripwire never loses a CI merge."""
+    gh = _gh(gh)
+    pr = _j(gh, f"repos/{repo}/pulls/{number}") or {}
+    if pr.get("merged") or pr.get("merged_at"):
+        return f"label kept: the pull request merged ({pr.get('merge_commit_sha') or '?'})"
     try:
-        _gh(gh)([f"repos/{repo}/issues/{number}/labels/{quote(AUTO_LABEL, safe='')}", "-X", "DELETE"])
+        gh([f"repos/{repo}/issues/{number}/labels/{quote(AUTO_LABEL, safe='')}", "-X", "DELETE"])
     except AFError as e:
         if "404" not in str(e):
             raise
