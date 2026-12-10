@@ -422,12 +422,19 @@ def _policy(pol_text, where):
 
 # ------------------------------------------------------------------ GitHub reads (trusted half)
 
-def ci_state(gh, repo, sha, exclude=()) -> dict:
+def _validates(c, not_validation) -> bool:
+    return not (c["name"] in not_validation or (c.get("app") and f"app:{c['app']}" in not_validation))
+
+
+def ci_state(gh, repo, sha, exclude=(), not_validation=()) -> dict:
     """CI on a head, leaving out this pipeline's own workflows (`exclude`: workflow file paths).
 
-    state: green (something ran and passed, nothing failed or pending), none (no other check run or status:
-    no CI applies), pending, failed, or unknown (an error, or more runs than one page shows)."""
+    `not_validation` names checks that must not fail but don't validate behavior (a check name, or app:<slug>,
+    such as app:gitguardian for a secret scanner): they never make CI green.
+    state: green (a validating check passed, nothing failed or pending), none (no validating check ran: no CI
+    applies), pending, failed, or unknown (an error, or more runs than one page shows)."""
     exclude = {e.strip() for e in exclude if e and e.strip()}
+    not_validation = {n.strip() for n in not_validation if n and n.strip()}
     try:
         wruns = (_j(gh, f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100") or {}).get("workflow_runs") or []
         skip = {r.get("check_suite_id") for r in wruns if str(r.get("path") or "").split("@")[0] in exclude}
@@ -439,8 +446,8 @@ def ci_state(gh, repo, sha, exclude=()) -> dict:
     if (got.get("total_count") or 0) > len(runs):
         return {"state": "unknown", "checks": [], "detail": "more check runs than one page shows"}
     mine = [r for r in runs if (r.get("check_suite") or {}).get("id") not in skip]
-    checks = [{"name": r.get("name") or "?", "status": r.get("status"), "conclusion": r.get("conclusion")}
-              for r in mine]
+    checks = [{"name": r.get("name") or "?", "status": r.get("status"), "conclusion": r.get("conclusion"),
+               "app": (r.get("app") or {}).get("slug")} for r in mine]
     statuses = status.get("statuses") or []
     checks += [{"name": s.get("context") or "?", "status": "completed" if s.get("state") != "pending" else "pending",
                 "conclusion": {"success": "success", "pending": None}.get(s.get("state"), "failure")}
@@ -449,10 +456,12 @@ def ci_state(gh, repo, sha, exclude=()) -> dict:
         state = "failed"
     elif any(c["status"] != "completed" for c in checks):
         state = "pending"
-    elif any(c["conclusion"] == "success" for c in checks):
+    elif any(c["conclusion"] == "success" and _validates(c, not_validation) for c in checks):
         state = "green"
     else:
-        state = "none"  # nothing else ran, or everything else was skipped: no CI applies to this head
+        state = "none"  # no validating check ran, or all were skipped: no CI applies to this head
+    for c in checks:
+        c["validates"] = _validates(c, not_validation)
     return {"state": state, "checks": checks, "detail": ""}
 
 
@@ -599,9 +608,19 @@ def _links():
     return f"{server}/{repo}/actions/runs/{run}" if repo and run else None
 
 
-def pr_from_event(event_path, repo):
-    """The PR number a trusted run is about: workflow_run (from a same-repo pull_request) or workflow_dispatch."""
+def pr_from_event(event_path, repo, gh=None):
+    """The PR number a trusted run is about: workflow_run (from a same-repo pull_request), status (a commit
+    status such as Xcode Cloud's finished on a PR head) or workflow_dispatch."""
     ev = json.loads(Path(event_path).read_text(encoding="utf-8"))
+    if isinstance(ev.get("sha"), str) and "context" in ev and "state" in ev:
+        if ev["state"] == "pending":
+            return None, "a pending status changes nothing"
+        sha = ev["sha"].lower()
+        pulls = _j(_gh(gh), f"repos/{repo}/commits/{sha}/pulls") or []
+        nums = [p["number"] for p in pulls if p.get("state") == "open"
+                and ((p.get("head") or {}).get("sha") or "").lower() == sha
+                and (((p.get("head") or {}).get("repo") or {}).get("full_name") or "").lower() == repo.lower()]
+        return (nums[0], None) if nums else (None, "the status is not on an open same-repo pull request's head")
     wr = ev.get("workflow_run")
     if isinstance(wr, dict):
         if wr.get("event") != "pull_request":
@@ -614,7 +633,7 @@ def pr_from_event(event_path, repo):
     return (int(n), None) if n.isdigit() else (None, "no pull request number given")
 
 
-def gate(repo, number, review_workflow, mode=None, exclude=(), cleared_at=None, merge_method="squash",
+def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=(), cleared_at=None, merge_method="squash",
          allow_fix=True, fix_note=None, dry_run=False, gh=None, now=None, workdir=None, artifact=None,
          record_only=False) -> dict:
     """Record the review of the PR's current head and decide: fix, merge or wait. Writes to GitHub with the
@@ -693,10 +712,10 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), cleared_at=None, 
 
     # Record: floor from GitHub, CI from GitHub, the rules from review_packet.
     report = review.floor_report(diff, pol_text, where)
-    ci = ci_state(gh, repo, head, exclude=[review_workflow, *exclude])
+    ci = ci_state(gh, repo, head, exclude=[review_workflow, *exclude], not_validation=not_validation)
     packet = rev["packet"]
     packet["validation"]["checks"] = [
-        {"name": c["name"][:120], "source": "ci",
+        {"name": c["name"][:120] + ("" if c["validates"] else " (not validation)"), "source": "ci",
          "result": "pass" if c["conclusion"] in GREEN else ("fail" if c["status"] == "completed" else "not_run"),
          "detail": f"{c['status']}/{c['conclusion'] or '-'} on {head[:12]}"} for c in ci["checks"][:20]]
     packet["validation"]["independent"] = ci["state"] == "green"

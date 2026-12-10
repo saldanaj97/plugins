@@ -1,7 +1,8 @@
 # Agent-factory risk review, trusted half (plugins/agent-factory/docs/risk-review.md section 9).
 #
 # A repository calls this from a workflow on its default branch, triggered by workflow_run (the review and the
-# repository's CI workflows finishing) and workflow_dispatch, so a pull request can't change what runs here. It
+# repository's CI workflows finishing), status (an outside CI, such as Xcode Cloud, finishing on a PR head) and
+# workflow_dispatch, so a pull request can't change what runs here. It
 # treats the review artifact as untrusted: `review ci gate` recomputes the floor, reads CI from GitHub, applies
 # the tier rules, posts the sticky comment, label and inline findings with the workflow token, and decides:
 #   fix   - commit the review's one fix patch in a fresh clone and push it with the merge PAT; the push
@@ -40,6 +41,12 @@ on:
         description: More workflow files whose checks don't count as CI, one per line.
         type: string
         default: ""
+      ci_not_validation:
+        description: >-
+          Checks that must not fail but don't validate behavior (they never make CI green), one per line: a check
+          or status name, or app:<slug> such as app:gitguardian.
+        type: string
+        default: ""
       merge_method:
         type: string
         default: squash
@@ -61,6 +68,7 @@ jobs:
   gate:
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'status' && github.event.state != 'pending') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ${{ fromJSON(inputs.runs_on) }}
@@ -122,6 +130,7 @@ jobs:
           CLEARED: ${{ inputs.tripwire_cleared_at }}
           REVIEW_WF: ${{ inputs.review_workflow }}
           EXCLUDE: ${{ inputs.ci_exclude }}
+          NOT_VALIDATION: ${{ inputs.ci_not_validation }}
           METHOD: ${{ inputs.merge_method }}
           PR: ${{ inputs.pr }}
         run: |
@@ -133,6 +142,7 @@ jobs:
           if [[ -n "$PR" ]]; then args+=(--pr "$PR"); else args+=(--event "$GITHUB_EVENT_PATH"); fi
           if [[ -n "$CLEARED" ]]; then args+=(--tripwire-cleared-at "$CLEARED"); fi
           while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--exclude "$w"); fi; done <<< "$EXCLUDE"
+          while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--not-validation "$w"); fi; done <<< "$NOT_VALIDATION"
           python3 "$AF" review ci gate "${args[@]}"
 
       - name: Commit the fix in a fresh clone
@@ -194,6 +204,7 @@ jobs:
           CLEARED: ${{ inputs.tripwire_cleared_at }}
           REVIEW_WF: ${{ inputs.review_workflow }}
           EXCLUDE: ${{ inputs.ci_exclude }}
+          NOT_VALIDATION: ${{ inputs.ci_not_validation }}
           METHOD: ${{ inputs.merge_method }}
         run: |
           set -euo pipefail
@@ -205,6 +216,7 @@ jobs:
                 --merge-method "$METHOD" --no-fix --fix-note "$reason" --record-only)
           if [[ -n "$CLEARED" ]]; then args+=(--tripwire-cleared-at "$CLEARED"); fi
           while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--exclude "$w"); fi; done <<< "$EXCLUDE"
+          while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--not-validation "$w"); fi; done <<< "$NOT_VALIDATION"
           python3 "$AF" review ci gate "${args[@]}"
 
       - name: Merge

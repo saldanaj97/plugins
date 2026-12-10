@@ -468,6 +468,7 @@ def cmd_review_ci(a):
             rci.write_outputs(a.github_output, {"action": "none"})
             return 0
         r = rci.gate(repo, number, a.review_workflow, mode=a.mode, exclude=a.exclude or (),
+                     not_validation=a.not_validation or (),
                      cleared_at=a.tripwire_cleared_at, merge_method=a.merge_method, allow_fix=not a.no_fix,
                      fix_note=a.fix_note, dry_run=a.dry_run, workdir=a.workdir, artifact=a.artifact,
                      record_only=a.record_only)
@@ -982,6 +983,8 @@ def build_parser():
     y.add_argument("--review-workflow", required=True, help="the caller workflow path of the review, e.g. "
                                                             ".github/workflows/risk-review.yml")
     y.add_argument("--exclude", action="append", help="another workflow path whose checks don't count as CI")
+    y.add_argument("--not-validation", action="append", help="a check name, or app:<slug>, that must not fail but "
+                                                              "doesn't make CI green (a secret scanner)")
     y.add_argument("--mode", help="AF_AUTO_MERGE: off, dry-run, low or medium (empty means dry-run)")
     y.add_argument("--tripwire-cleared-at", help="AF_TRIPWIRE_CLEARED_AT: reverts before it don't count")
     y.add_argument("--merge-method", default="squash", choices=("squash", "merge", "rebase"))
