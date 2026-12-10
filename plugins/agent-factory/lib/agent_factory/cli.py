@@ -448,17 +448,24 @@ def cmd_review_ci(a):
     if a.ccmd == "prepare":
         r = rci.prepare(a.pr, a.out, fix=not a.no_fix, workspace=a.workspace)
         rci.write_outputs(a.github_output, {k: r[k] for k in ("model", "fix_allowed", "floor", "head_sha", "judge",
-                                                              "allowed_tools", "prompt", "schema", "draft")})
+                                                              "allowed_tools", "prompt", "schema", "draft",
+                                                              "security", "security_prompt", "security_schema")})
         _out(f"{r['repo']}#{r['number']} at {r['head_sha'][:12]}: floor {r['floor']}, model {r['model']}, "
-             f"fix {'allowed' if r['fix_allowed'] else 'not allowed'}")
+             f"fix {'allowed' if r['fix_allowed'] else 'not allowed'}, security review "
+             f"{'yes' if r['security'] else 'no'}")
         return 0
     if a.ccmd == "collect":
         text = sys.stdin.read() if a.structured == "-" else (Path(a.structured).read_text(encoding="utf-8")
                                                               if Path(a.structured).is_file() else a.structured)
+        sec = None
+        if a.security_wanted and a.security and Path(a.security).is_file():
+            sec = Path(a.security).read_text(encoding="utf-8")
         r = rci.collect(text, a.inp, a.out, workspace=a.workspace, fix_allowed=a.fix_allowed, model=a.model,
-                        run_id=a.run_id)
+                        run_id=a.run_id, security=sec, security_wanted=a.security_wanted)
         _out(f"collected: judge tier {r['tier']}, {r['findings']} finding(s) (worst {r['max_severity']}), "
-             f"review {'complete' if r['complete'] else 'partial'}, fix patch {'yes' if r['patch'] else 'no'}")
+             f"review {'complete' if r['complete'] else 'partial'}, fix patch {'yes' if r['patch'] else 'no'}"
+             + (f"; security review: {len(r['security']['findings'])} finding(s)" if r["security"]["ran"]
+                else f"; security review: {r['security']['error']}" if r["security"]["wanted"] else ""))
         return 0
     if a.ccmd == "gate":
         repo = a.repo
@@ -978,6 +985,8 @@ def build_parser():
     y.add_argument("--fix-allowed", action="store_true")
     y.add_argument("--model")
     y.add_argument("--run-id")
+    y.add_argument("--security", help="the security review's structured output (a file)")
+    y.add_argument("--security-wanted", action="store_true", help="prepare said this floor needs a security review")
     y = cis.add_parser("gate", help="record the review of the PR's head (comment, label, inline findings) and "
                                     "decide: fix, merge or wait; prints action=<fix|merge|none>")
     y.add_argument("--repo", required=True, help="owner/name")

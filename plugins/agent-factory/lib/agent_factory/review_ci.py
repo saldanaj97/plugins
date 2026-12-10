@@ -66,6 +66,12 @@ FIX_FORBIDDEN = (".github/**", ".af-ci/**", ".git/**", "**/.git/**")
 # Policy categories whose files a CI fix may not touch (review policy, agent instructions and settings).
 FIX_FORBIDDEN_CATEGORIES = ("review-policy", "agent-governance", "secrets", "prod-infra")
 PROMPT_FILE = Path(__file__).resolve().parents[2] / "ci" / "review-prompt.md"
+# Decision 12 (DEV-252): a security review when the floor matches one of these categories. The prompt is adapted
+# from anthropics/claude-code-security-review (MIT; ci/security-prompt.LICENSE) to read the prepared diff.
+SECURITY_PROMPT_FILE = PROMPT_FILE.parent / "security-prompt.md"
+SECURITY_CATEGORIES = ("auth", "security-privacy", "secrets", "payments", "data-integrity")
+MAX_SECURITY = 20
+MIN_SECURITY_CONFIDENCE = 8
 
 
 def _gh(gh):
@@ -223,8 +229,61 @@ def output_schema() -> dict:
                                             "skipped": {"type": "array", "items": text}}}}}
 
 
-def _prompt(values) -> str:
-    return Template(PROMPT_FILE.read_text(encoding="utf-8")).substitute(values)
+def security_schema() -> dict:
+    """The structured output of the security review: findings with their exploit and fix, and coverage."""
+    text = {"type": "string"}
+    finding = {"type": "object", "additionalProperties": False,
+               "required": ["severity", "category", "path", "line", "title", "description", "exploit_scenario",
+                            "recommendation", "confidence"],
+               "properties": {"severity": {"enum": list(SEVERITIES)}, "category": text, "path": text,
+                              "line": {"type": "integer", "minimum": 0}, "title": text, "description": text,
+                              "exploit_scenario": text, "recommendation": text,
+                              "confidence": {"type": "integer", "minimum": 1, "maximum": 10}}}
+    return {"type": "object", "additionalProperties": False, "required": ["findings", "complete", "skipped"],
+            "properties": {"findings": {"type": "array", "items": finding}, "complete": {"type": "boolean"},
+                           "skipped": {"type": "array", "items": text}}}
+
+
+def normalize_security(raw) -> list:
+    """Security findings from the untrusted review: typed, bounded, confidence 8 or more, most severe first."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise AFError("security findings must be a list")
+    out = []
+    for i, f in enumerate(raw[:MAX_SECURITY * 2]):
+        if not isinstance(f, dict):
+            raise AFError(f"security findings[{i}] must be an object")
+        sev, conf = f.get("severity"), f.get("confidence")
+        if sev not in SEVERITIES:
+            raise AFError(f"security findings[{i}].severity must be one of {', '.join(SEVERITIES)}")
+        if not isinstance(conf, int) or isinstance(conf, bool) or conf < MIN_SECURITY_CONFIDENCE:
+            continue  # the prompt's own filter: only confidence 8 to 10 is reported
+        path, title = f.get("path"), f.get("title")
+        if not isinstance(path, str) or not isinstance(title, str) or not title.strip():
+            raise AFError(f"security findings[{i}] needs a path and a title")
+        line = f.get("line", 0)
+        if not isinstance(line, int) or isinstance(line, bool) or line < 0:
+            line = 0
+        cat = re.sub(r"[^a-z0-9_]+", "_", str(f.get("category") or "other").lower()).strip("_")[:60] or "other"
+        body = "\n\n".join(x for x in (
+            str(f.get("description") or "")[:1500],
+            "Exploit: " + str(f.get("exploit_scenario"))[:1200] if f.get("exploit_scenario") else "",
+            "Fix: " + str(f.get("recommendation"))[:1200] if f.get("recommendation") else "") if x)
+        out.append({"severity": sev, "category": cat, "path": path.strip().lstrip("/")[:300], "line": line,
+                    "title": re.sub(r"\s+", " ", title).strip()[:200], "body": body[:4000],
+                    "confidence": min(conf, 10)})
+    out.sort(key=lambda x: -rp.rank(x["severity"]))
+    return out[:MAX_SECURITY]
+
+
+def security_needed(report) -> bool:
+    """Decision 12: the floor matches auth, security-privacy, secrets, payments or data-integrity."""
+    return bool({c["id"] for c in report.get("categories") or []} & set(SECURITY_CATEGORIES))
+
+
+def _prompt(values, file=None) -> str:
+    return Template((file or PROMPT_FILE).read_text(encoding="utf-8")).substitute(values)
 
 
 def prepare(url, out_dir, fix=True, gh=None, workspace=None) -> dict:
@@ -286,12 +345,45 @@ def prepare(url, out_dir, fix=True, gh=None, workspace=None) -> dict:
     schema = json.dumps(output_schema(), separators=(",", ":"))
     (out / "schema.json").write_text(schema, encoding="utf-8")
     tools = "Read,Grep,Glob" + (",Edit(/**)" if fix_allowed else "")
+    security = security_needed(rep)
+    sec_prompt = sec_schema = ""
+    if security:
+        sec_cats = ", ".join(c["id"] for c in rep["categories"] if c["id"] in SECURITY_CATEGORIES)
+        sec_prompt = _prompt({"repo": repo, "number": number, "head": head, "base": info.get("base") or "main",
+                              "in_dir": IN_DIR, "categories": sec_cats}, SECURITY_PROMPT_FILE)
+        sec_schema = json.dumps(security_schema(), separators=(",", ":"))
+        (out / "security-prompt.md").write_text(sec_prompt, encoding="utf-8")
+        (out / "security-schema.json").write_text(sec_schema, encoding="utf-8")
     return {"repo": repo, "number": number, "head_sha": head, "floor": rep["floor"], "judge": judge,
             "model": "opus" if judge else "sonnet", "fix_allowed": fix_allowed, "prior_ci_fix": prior_fix,
-            "allowed_tools": tools, "prompt": prompt, "schema": schema, "draft": pr_doc["draft"]}
+            "allowed_tools": tools, "prompt": prompt, "schema": schema, "draft": pr_doc["draft"],
+            "security": security, "security_prompt": sec_prompt, "security_schema": sec_schema}
 
 
-def collect(structured, in_dir, out_dir, workspace=".", fix_allowed=False, model=None, run_id=None) -> dict:
+def _collect_security(text, wanted) -> dict:
+    """The security review's structured output, or why there is none. Never raises: a failed security review
+    is recorded (ran false) and the trusted side waits for a person."""
+    doc = {"wanted": bool(wanted), "ran": False, "complete": False, "findings": [], "skipped": [], "error": None}
+    if not wanted:
+        return doc
+    if not (text or "").strip():
+        doc["error"] = "the security review returned no structured output (it failed, timed out or was skipped)"
+        return doc
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise AFError("not an object")
+        doc["findings"] = normalize_security(data.get("findings"))
+    except (ValueError, AFError) as e:
+        doc["error"] = f"the security review's output is malformed: {str(e)[:200]}"
+        return doc
+    doc.update(ran=True, complete=data.get("complete") is True,
+               skipped=[str(x)[:200] for x in (data.get("skipped") or [])[:20]])
+    return doc
+
+
+def collect(structured, in_dir, out_dir, workspace=".", fix_allowed=False, model=None, run_id=None,
+            security=None, security_wanted=False) -> dict:
     """Check Claude's structured output and write the artifact. The trusted side checks all of it again."""
     if not (structured or "").strip():
         raise AFError("Claude returned no structured output; nothing to collect")
@@ -325,12 +417,13 @@ def collect(structured, in_dir, out_dir, workspace=".", fix_allowed=False, model
                    "patch": bool(patch.strip())},
            "coverage": {"complete": cov.get("complete") is True,
                         "skipped": [str(x)[:200] for x in (cov.get("skipped") or [])[:50]]},
+           "security": _collect_security(security, security_wanted),
            "run_id": run_id, "collected_at": now_iso()}
     (out / "review.json").write_text(json.dumps(doc, indent=1), encoding="utf-8")
     if patch.strip():
         (out / "fix.patch").write_text(patch, encoding="utf-8")
     return {"findings": len(findings), "max_severity": max_severity(findings), "patch": bool(patch.strip()),
-            "tier": packet["risk"]["tier"], "complete": doc["coverage"]["complete"]}
+            "tier": packet["risk"]["tier"], "complete": doc["coverage"]["complete"], "security": doc["security"]}
 
 
 def _pin_packet(packet, pr) -> dict:
@@ -644,7 +737,21 @@ def load_review(folder, repo, number, head) -> dict:
                          "skipped": [rpk.clean(x, 200) for x in (cov.get("skipped") or [])[:20]
                                      if isinstance(x, str)]},
             "model": doc.get("model") if doc.get("model") in ("opus", "sonnet") else None,
-            "patch": patch}
+            "security": _load_security(doc.get("security")), "patch": patch}
+
+
+def _load_security(raw) -> dict:
+    """The artifact's security block, re-checked. Whether it was needed is decided by the trusted side's floor."""
+    sec = raw if isinstance(raw, dict) else {}
+    out = {"ran": sec.get("ran") is True, "complete": sec.get("complete") is True, "findings": [],
+           "skipped": [rpk.clean(x, 200) for x in (sec.get("skipped") or [])[:20] if isinstance(x, str)],
+           "error": rpk.clean(sec.get("error"), 300) if isinstance(sec.get("error"), str) else None}
+    if out["ran"]:
+        try:
+            out["findings"] = normalize_security(sec.get("findings"))
+        except AFError as e:
+            out.update(ran=False, error=f"malformed security findings: {str(e)[:200]}")
+    return out
 
 
 def read_sticky(gh, repo, number) -> tuple:
@@ -798,6 +905,15 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
     # Findings describe this head. A fix the review made was not applied to it (a pushed fix makes a new head), so
     # every finding counts as open here, whatever the review said it fixed.
     findings = [{**f, "fix_not_applied": f["fixed"], "fixed": False} for f in rev["findings"]]
+    # The security review (decision 12): needed by this floor, whatever the artifact says; its findings are concerns.
+    sec = rev["security"]
+    sec["needed"] = security_needed(report)
+    if sec["needed"] and sec["ran"]:
+        packet.setdefault("concerns", [])
+        for f in sec["findings"]:
+            where = f["path"] + (f":{f['line']}" if f["line"] else "")
+            packet["concerns"].append({"severity": f["severity"],
+                                       "text": f"Security ({f['category']}): {f['title']} at {where}"[:300]})
     worst = max_severity(findings)
     ci_review = {"ran": True, "complete": rev["coverage"]["complete"], "max_severity": worst}
     recorded = rpk.apply_rules(packet, report, "ci", ci_green=ci["state"], ci_review=ci_review)
@@ -830,6 +946,9 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
     high += [c for c in recorded.get("concerns") or [] if c["severity"] in ("critical", "high")]
     if high:
         reasons.append(f"{len(high)} critical or high finding(s) or concern(s)")
+    if sec["needed"] and not sec["ran"]:
+        reasons.append("the security review this floor needs did not finish on this head"
+                       + (f" ({sec['error']})" if sec.get("error") else ""))
     if sampled:
         reasons.append("picked for the 1-in-10 audit of low-tier merges: a person reviews and merges it")
     for t in tripwires(gh, repo, cleared_at, now):
@@ -867,7 +986,7 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
                 "claimed_tier": recorded["risk"]["claimed_tier"], "ci": ci["state"], "mode": mode,
                 "verdict": verdict, "reasons": reasons, "review_run": run.get("id"), "gate_run": _links(),
                 "model": rev["model"], "audit_sampled": bool(sampled), "packet": rev["packet"],
-                "findings": findings, "fix": fix_info, "recorded_at": now_iso()}
+                "findings": findings, "security": sec, "fix": fix_info, "recorded_at": now_iso()}
     if isinstance(blob, dict) and blob.get("fix_skipped"):
         blob_doc["fix_skipped"] = blob["fix_skipped"]
     if fix_note and fix_info["present"]:
@@ -949,6 +1068,19 @@ def compose(recorded, gate_out, findings, inline, ci, rev, fix_info, review_url,
         L.append("- Not reviewed: " + ", ".join(rev["coverage"]["skipped"][:10]))
     if fix_info.get("refused"):
         L.append("- Fix not applied: " + "; ".join(rpk.clean(x, 200) for x in fix_info["refused"][:5]))
+    sec = rev.get("security") or {}
+    if sec.get("needed"):
+        if not sec.get("ran"):
+            L += ["", "**Security review:** did not finish on this head" + (
+                f": {rpk.clean(sec['error'], 200)}" if sec.get("error") else "")]
+        else:
+            L += ["", f"**Security review** ({len(sec['findings'])} finding(s), confidence 8+"
+                      + ("" if sec.get("complete") else "; partial") + ")"]
+            for f in sec["findings"][:10]:
+                where = f"`{rpk.clean(f['path'], 150)}" + (f":{f['line']}`" if f["line"] else "`")
+                L.append(f"- `{f['severity']}` {where} {rpk.clean(f['category'], 60)}: {rpk.clean(f['title'], 200)}")
+            if not sec["findings"]:
+                L.append("- none")
     L += ["", f"**CI:** `{ci['state']}`" + (": " + ", ".join(
         f"{rpk.clean(c['name'], 80)} ({c['conclusion'] or c['status']})" for c in ci["checks"][:8])
         if ci["checks"] else " (no CI check applies to this head)" if ci["state"] == "none" else "")]

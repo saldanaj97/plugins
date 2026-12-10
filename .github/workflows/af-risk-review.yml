@@ -29,9 +29,16 @@ on:
       max_turns:
         type: number
         default: 80
+      security_model:
+        description: >-
+          Model of the security review, which runs only when the floor matches auth, security-privacy, secrets,
+          payments or data-integrity.
+        type: string
+        default: opus
       timeout_minutes:
+        description: Job timeout; covers the security review (at most 20 minutes) and the main review.
         type: number
-        default: 40
+        default: 55
     secrets:
       OP_SERVICE_ACCOUNT_TOKEN:
         required: true
@@ -118,6 +125,31 @@ jobs:
           OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_oauth_ref }}
 
+      # Decision 12: a security review when the floor matches auth, security-privacy, secrets, payments or
+      # data-integrity. The prompt is adapted from anthropics/claude-code-security-review (MIT) to read the prepared
+      # diff: Claude Code's built-in /security-review needs Bash(git ...) and an origin/HEAD this one-commit,
+      # no-shell checkout doesn't have. Read-only, before the main review can edit the tree. A failure is recorded,
+      # not fatal: the gate then waits for a person.
+      - name: Security review with Claude
+        id: security
+        if: steps.prep.outputs.security == 'true'
+        continue-on-error: true
+        timeout-minutes: 20
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+        with:
+          claude_code_oauth_token: ${{ steps.op.outputs.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.prep.outputs.security_prompt }}
+          settings: '{"permissions":{"blockWritesOutsideWorkingDirectories":true,"blockReadsOutsideWorkingDirectories":true}}'
+          claude_args: >-
+            --model ${{ inputs.security_model }}
+            --max-turns ${{ inputs.max_turns }}
+            --allowedTools "Read,Grep,Glob"
+            --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task"
+            --json-schema '${{ steps.prep.outputs.security_schema }}'
+
       # Opus judges and reviews; when the floor is already high, the judge is skipped and Sonnet reviews.
       # No Bash and no web: Claude reads the inputs and the checkout, and may only edit files inside it.
       - name: Review with Claude
@@ -140,6 +172,8 @@ jobs:
       - name: Collect the review
         env:
           STRUCTURED: ${{ steps.claude.outputs.structured_output }}
+          SECURITY: ${{ steps.security.outputs.structured_output }}
+          SECURITY_WANTED: ${{ steps.prep.outputs.security }}
           FIX_ALLOWED: ${{ steps.prep.outputs.fix_allowed }}
           MODEL: ${{ steps.prep.outputs.model }}
         run: |
@@ -147,6 +181,10 @@ jobs:
           printf '%s' "$STRUCTURED" > "$RUNNER_TEMP/af-structured.json"
           args=()
           if [[ "$FIX_ALLOWED" == "true" ]]; then args+=(--fix-allowed); fi
+          if [[ "$SECURITY_WANTED" == "true" ]]; then
+            printf '%s' "$SECURITY" > "$RUNNER_TEMP/af-security.json"
+            args+=(--security-wanted --security "$RUNNER_TEMP/af-security.json")
+          fi
           python3 "$AF" review ci collect --in "$GITHUB_WORKSPACE/.af-ci" --out "$RUNNER_TEMP/af-review" \
             --structured "$RUNNER_TEMP/af-structured.json" --workspace "$GITHUB_WORKSPACE" --model "$MODEL" \
             --run-id "$GITHUB_RUN_ID" "${args[@]}"
