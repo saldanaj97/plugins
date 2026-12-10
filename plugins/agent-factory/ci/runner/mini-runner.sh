@@ -35,7 +35,7 @@ LOGS="$HOME/Library/Logs/af-runner"
 AGENT_PREFIX="dev.agent-factory.runner"
 FAST_SECS="${AF_RUNNER_FAST_SECS:-120}"   # a runner that exits sooner than this without a job is a fast exit
 MAX_FAST="${AF_RUNNER_MAX_FAST:-5}"       # fast exits in a row before `run` halts
-HALT_SECS="${AF_RUNNER_HALT_SECS:-3600}"  # while halted, one registration attempt this often
+HALT_SECS="${AF_RUNNER_HALT_SECS:-3600}"  # while halted, retry after 5 min, 15 min, then this often
 RENOTIFY_SECS=86400                       # while halted, the notification repeats at most daily
 DEPRECATION_DAYS=30                       # `check` alerts when GitHub's cut-off for the pinned version is nearer
 RELEASE_DAYS=14                           # `check` alerts when a newer release has been out longer than this
@@ -61,7 +61,7 @@ cmd_build() {
 }
 
 cmd_run() {
-  local repo="$1" fails=0 fast=0 halted=0 notified=0 name jit rc out started cause halt_file
+  local repo="$1" fails=0 fast=0 halted=0 notified=0 pause=0 name jit rc out started cause halt_file
   check_repo "$repo"
   halt_file="${LOGS:?}/$(slug "$repo").halted"
   mkdir -p "$LOGS"
@@ -109,7 +109,8 @@ cmd_run() {
 
     # It exited within FAST_SECS without a job: GitHub refused it (a deprecated runner version does this) or
     # it broke. Re-registering every few seconds would go on forever while jobs sit queued, so after MAX_FAST
-    # in a row, halt: say why, notify, and try once every HALT_SECS until a runner takes a job.
+    # in a row, halt: say why, notify, and try again after 5 minutes, 15 minutes, then every HALT_SECS, until
+    # a runner takes a job (the short first waits get past a brief GitHub or network outage quickly).
     fast=$((fast + 1))
     if (( fast < MAX_FAST )); then
       log "$name: exited without a job ($fast of $MAX_FAST in a row before halting)"
@@ -120,22 +121,25 @@ cmd_run() {
     [[ -n "$cause" ]] || cause="$(grep -v '^[[:space:]]*$' "$out" | tail -n 1 | cut -c1-300 || true)"
     [[ -n "$cause" ]] || cause="no output (exit $rc)"
     if (( ! halted )); then
-      halted=1
+      halted=1 pause=300
       notified="$(date +%s)"
       log "HALTED: $fast runners in a row exited without a job. Cause: $cause"
-      log "HALTED: trying again once every ${HALT_SECS}s. If the runner version is deprecated, bump it" \
-        "(docs/risk-review.md section 9) and run: mini-runner.sh install $repo"
+      log "HALTED: trying again in 5 minutes, 15 minutes, then every ${HALT_SECS}s. If the runner version" \
+        "is deprecated, bump it (docs/risk-review.md section 9) and run: mini-runner.sh install $repo"
       printf '%s halted after %s runners in a row exited without a job\ncause: %s\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$fast" "$cause" > "$halt_file"
       notify "Mini runner halted" "$repo" "$cause"
     else
+      pause=$(( pause < 900 ? 900 : HALT_SECS ))
       log "still halted. Cause: $cause"
       if (( $(date +%s) - notified >= RENOTIFY_SECS )); then
         notified="$(date +%s)"
         notify "Mini runner still halted" "$repo" "$cause"
       fi
     fi
-    sleep "$HALT_SECS"
+    if (( pause > HALT_SECS )); then pause="$HALT_SECS"; fi
+    log "next try in ${pause}s"
+    sleep "$pause"
   done
 }
 
@@ -166,18 +170,22 @@ RELEASE_JQ='
 
 # Reports and changes nothing: no bump, no rebuild. Exit 0 all clear, 1 something to act on, 2 check failed.
 cmd_check() {
-  local repo="$1" prog dep rel findings line
+  local repo="$1" prog dep rel findings line err
   check_repo "$repo"
+  # gh's stderr (errors, upgrade notices) is kept apart, so a notice can never read as a finding.
+  err="$(mktemp "${TMPDIR:-/tmp}/af-runner-check.XXXXXX")"
+  # shellcheck disable=SC2064  # expanded now on purpose, as in cmd_run
+  trap "rm -f -- '$err'" EXIT
   prog="${DEPRECATION_JQ//__VERSION__/$RUNNER_VERSION}"
   if ! dep="$(gh api "repos/$repo/actions/runners/deprecations/$RUNNER_VERSION" \
-        --jq "${prog//__DAYS__/$DEPRECATION_DAYS}" 2>&1)"; then
-    log "check failed: could not read GitHub's cut-off dates for runner $RUNNER_VERSION: $dep"
+        --jq "${prog//__DAYS__/$DEPRECATION_DAYS}" 2>"$err")"; then
+    log "check failed: could not read GitHub's cut-off dates for runner $RUNNER_VERSION: $dep $(cat "$err")"
     notify "Mini runner check failed" "$repo" "Could not read GitHub's cut-off dates for runner $RUNNER_VERSION."
     return 2
   fi
   prog="${RELEASE_JQ//__VERSION__/$RUNNER_VERSION}"
-  if ! rel="$(gh api "repos/actions/runner/releases?per_page=50" --jq "${prog//__DAYS__/$RELEASE_DAYS}" 2>&1)"; then
-    log "check failed: could not read actions/runner releases: $rel"
+  if ! rel="$(gh api "repos/actions/runner/releases?per_page=50" --jq "${prog//__DAYS__/$RELEASE_DAYS}" 2>"$err")"; then
+    log "check failed: could not read actions/runner releases: $rel $(cat "$err")"
     notify "Mini runner check failed" "$repo" "Could not read actions/runner releases."
     return 2
   fi
