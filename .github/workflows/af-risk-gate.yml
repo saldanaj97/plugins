@@ -1,0 +1,266 @@
+# Agent-factory risk review, trusted half (plugins/agent-factory/docs/risk-review.md section 9).
+#
+# A repository calls this from a workflow on its default branch, triggered by workflow_run (the review and the
+# repository's CI workflows finishing), status (an outside CI, such as Xcode Cloud, finishing on a PR head) and
+# workflow_dispatch, so a pull request can't change what runs here. It
+# treats the review artifact as untrusted: `review ci gate` recomputes the floor, reads CI from GitHub, applies
+# the tier rules, posts the sticky comment, label and inline findings with the workflow token, and decides:
+#   fix   - commit the review's one fix patch in a fresh clone and push it with the merge PAT; the push
+#           triggers a new review of the new head, which may not fix again;
+#   merge - merge with the merge PAT and --match-head-commit (AF_AUTO_MERGE low or medium only);
+#   none  - wait for a person (or a dry run said it would merge).
+# Nothing here polls or waits on another check: a CI workflow finishing triggers this workflow again.
+# On a shared self-hosted runner, every step works in fresh temp folders, never in the workspace an untrusted job
+# used, and the merge PAT is loaded only when a push or merge happens and given only to that command.
+name: af-risk-gate
+
+on:
+  workflow_call:
+    inputs:
+      plugins_ref:
+        description: The saldanaj97/plugins commit (full sha) this workflow is pinned to; the CLI runs from it.
+        type: string
+        required: true
+      runs_on:
+        description: JSON list of runner labels.
+        type: string
+        default: '["self-hosted"]'
+      auto_merge:
+        description: "AF_AUTO_MERGE: off, dry-run, low or medium. Empty means dry-run."
+        type: string
+        default: ""
+      tripwire_cleared_at:
+        description: AF_TRIPWIRE_CLEARED_AT, an ISO time; reverts of CI merges before it don't stop merges.
+        type: string
+        default: ""
+      review_workflow:
+        description: The caller workflow file of the review, whose checks don't count as CI.
+        type: string
+        default: .github/workflows/risk-review.yml
+      ci_exclude:
+        description: More workflow files whose checks don't count as CI, one per line.
+        type: string
+        default: ""
+      ci_checks:
+        description: >-
+          The checks that validate behavior, one per line (a check name, app:<slug>, workflow:<path> or
+          status:<context>). When set, only these make CI green; any other check must still not fail or be pending.
+          Empty: every check outside the excluded workflows and ci_not_validation counts.
+        type: string
+        default: ""
+      ci_not_validation:
+        description: >-
+          Checks that must not fail but don't validate behavior (they never make CI green), one per line: a check
+          or status name, or app:<slug> such as app:gitguardian.
+        type: string
+        default: ""
+      merge_method:
+        type: string
+        default: squash
+      pr:
+        description: A pull request number (workflow_dispatch); empty reads it from the workflow_run event.
+        type: string
+        default: ""
+      merge_pat_ref:
+        description: 1Password reference of the fine-grained PAT used for the fix push and the merge.
+        type: string
+        default: op://CI/af-merge-pat/credential
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  gate:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'status' && github.event.state != 'pending') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: read
+      checks: read
+      statuses: read
+    steps:
+      - name: Fetch agent-factory at the pinned commit
+        env:
+          AF_REF: ${{ inputs.plugins_ref }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          [[ "$AF_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "plugins_ref must be a full commit sha"; exit 1; }
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          d="$(mktemp -d "$RUNNER_TEMP/af.XXXXXX")"
+          git -C "$d" init -q
+          git -C "$d" fetch -q --depth 1 https://github.com/saldanaj97/plugins.git "$AF_REF"
+          git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          {
+            echo "AF=$d/plugins/agent-factory/bin/agent-factory"
+            echo "AF_SETUP=$d/plugins/agent-factory/ci/setup.sh"
+            echo "AGENT_FACTORY_DATA=$(mktemp -d "$RUNNER_TEMP/af-data.XXXXXX")"
+          } >> "$GITHUB_ENV"
+
+      - name: Check the runner's Python
+        id: py
+        run: |
+          cd "$RUNNER_TEMP"
+          if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+            python3 --version
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Python 3.9 or later on the runner; installing one."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        if: steps.py.outputs.ok != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gh
+        run: |
+          cd "$RUNNER_TEMP"
+          bash "$AF_SETUP"
+
+      - name: Record and gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.auto_merge }}
+          CLEARED: ${{ inputs.tripwire_cleared_at }}
+          REVIEW_WF: ${{ inputs.review_workflow }}
+          EXCLUDE: ${{ inputs.ci_exclude }}
+          NOT_VALIDATION: ${{ inputs.ci_not_validation }}
+          CI_CHECKS: ${{ inputs.ci_checks }}
+          METHOD: ${{ inputs.merge_method }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          args=(--repo "$GITHUB_REPOSITORY" --review-workflow "$REVIEW_WF" --mode "${MODE:-dry-run}"
+                --merge-method "$METHOD")
+          if [[ -n "$CLEARED" ]]; then args+=(--tripwire-cleared-at "$CLEARED"); fi
+          while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--exclude "$w"); fi; done <<< "$EXCLUDE"
+          while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--not-validation "$w"); fi; done <<< "$NOT_VALIDATION"
+          while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--ci-check "$w"); fi; done <<< "$CI_CHECKS"
+          # The same settings for the fallback steps below.
+          f="$(mktemp "$RUNNER_TEMP/af-gate-args.XXXXXX")"
+          printf '%s\0' "${args[@]}" > "$f"
+          echo "AF_GATE_ARGS=$f" >> "$GITHUB_ENV"
+          args+=(--workdir "$(mktemp -d "$RUNNER_TEMP/af-gate.XXXXXX")" --github-output "$GITHUB_OUTPUT")
+          if [[ -n "$PR" ]]; then args+=(--pr "$PR"); else args+=(--event "$GITHUB_EVENT_PATH"); fi
+          python3 "$AF" review ci gate "${args[@]}"
+
+      - name: Commit the fix in a fresh clone
+        id: commit
+        if: steps.gate.outputs.action == 'fix'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.gate.outputs.head_sha }}
+          PATCH: ${{ steps.gate.outputs.patch }}
+          SUMMARY: ${{ steps.gate.outputs.fix_summary }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          d="$(mktemp -d "$RUNNER_TEMP/af-fix.XXXXXX")"
+          git -C "$d" init -q
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth" \
+            git -C "$d" -c core.hooksPath=/dev/null fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$HEAD_SHA"
+          git -C "$d" -c core.hooksPath=/dev/null -c advice.detachedHead=false checkout -q FETCH_HEAD
+          echo "dir=$d" >> "$GITHUB_OUTPUT"
+          python3 "$AF" review ci apply-fix --clone "$d" --patch "$PATCH" --head "$HEAD_SHA" --summary "$SUMMARY" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --github-output "$GITHUB_OUTPUT"
+
+      # The service-account token reaches this step only, and only when a push or merge is about to happen.
+      - name: Load the merge token
+        id: op
+        if: (steps.gate.outputs.action == 'fix' && steps.commit.outcome == 'success') || steps.gate.outputs.action == 'merge'
+        continue-on-error: true
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          AF_MERGE_PAT: ${{ inputs.merge_pat_ref }}
+
+      # A push with the PAT (not the workflow token) so the pull_request workflows run on the new head.
+      - name: Push the fix
+        id: push
+        if: steps.gate.outputs.action == 'fix' && steps.commit.outcome == 'success' && steps.op.outcome == 'success'
+        continue-on-error: true
+        env:
+          PAT: ${{ steps.op.outputs.AF_MERGE_PAT }}
+          DIR: ${{ steps.commit.outputs.dir }}
+          BRANCH: ${{ steps.gate.outputs.branch }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$PAT" | base64 -w0)"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="$auth" \
+            git -C "$DIR" -c core.hooksPath=/dev/null push -q "https://github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$BRANCH"
+          echo "Pushed $(git -C "$DIR" rev-parse HEAD) to $BRANCH."
+
+      - name: Record the review without the fix
+        if: >-
+          !cancelled() && steps.gate.outputs.action == 'fix' &&
+          (steps.commit.outcome != 'success' || steps.push.outcome != 'success')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.gate.outputs.pr }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          reason="the fix patch did not apply to the head, the merge token did not load, or the push failed (see the gate run)"
+          # Records the review without the fix and remembers the skip, so later runs don't retry it. Record only:
+          # a merge waits for the next run of this workflow.
+          mapfile -d '' args < "$AF_GATE_ARGS"
+          python3 "$AF" review ci gate "${args[@]}" --pr "$PR" --no-fix --fix-note "$reason" --record-only
+
+      - name: Merge
+        id: merge
+        if: steps.gate.outputs.action == 'merge' && steps.op.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.op.outputs.AF_MERGE_PAT }}
+          PR: ${{ steps.gate.outputs.pr }}
+          HEAD_SHA: ${{ steps.gate.outputs.head_sha }}
+          METHOD: ${{ steps.gate.outputs.merge_method }}
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d "$RUNNER_TEMP/af-merge.XXXXXX")"
+          gh pr merge "$PR" -R "$GITHUB_REPOSITORY" "--$METHOD" --match-head-commit "$HEAD_SHA"
+
+      - name: Mark the pull request merged by CI
+        if: steps.merge.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.gate.outputs.pr }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .merge_commit_sha)"
+          python3 "$AF" review ci mark-merged --repo "$GITHUB_REPOSITORY" --pr "$PR" --merge-sha "$sha"
+
+      # The gate labelled the PR af:auto-merged before the merge (so the tripwire sees every CI merge); a merge
+      # that didn't happen takes the label off and records why, and waits for a person or the next gate run.
+      - name: Record a failed merge
+        if: "!cancelled() && steps.gate.outputs.action == 'merge' && steps.merge.outcome != 'success'"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.gate.outputs.pr }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 "$AF" review ci unmark --repo "$GITHUB_REPOSITORY" --pr "$PR"
+          mapfile -d '' args < "$AF_GATE_ARGS"
+          python3 "$AF" review ci gate "${args[@]}" --pr "$PR" --no-fix --record-only \
+            --wait-reason "the CI merge failed or its token did not load ($RUN_URL); re-run the gate once that is fixed"

@@ -1,0 +1,114 @@
+# Agent-factory risk review, after a merge (plugins/agent-factory/docs/risk-review.md section 9).
+#
+# A repository calls this from a workflow on pushes to its default branch. When the pushed commit is a pull
+# request's merge commit, `review ci post-merge` posts a recap on the Linear issue named in the branch, title or
+# body, adds a Shipped line on the Notion project hub, adds a Project Decisions row for each bullet under a
+# `## Decisions` heading in the PR body, and records the merge in the review comment's hidden packet. Each part
+# runs even when another fails; the job fails if any did.
+name: af-risk-post-merge
+
+on:
+  workflow_call:
+    inputs:
+      plugins_ref:
+        description: The saldanaj97/plugins commit (full sha) this workflow is pinned to; the CLI runs from it.
+        type: string
+        required: true
+      runs_on:
+        description: JSON list of runner labels.
+        type: string
+        default: '["self-hosted"]'
+      notion_hub:
+        description: The Notion project hub page id (its Shipped toggle gets the line).
+        type: string
+        default: ""
+      notion_decisions_db:
+        description: The Notion Project Decisions database id.
+        type: string
+        default: ""
+      linear_ref:
+        type: string
+        default: op://CI/linear-ci/credential
+      notion_ref:
+        type: string
+        default: op://CI/notion-ci/credential
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  post-merge:
+    if: github.event_name == 'push'
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Fetch agent-factory at the pinned commit
+        env:
+          AF_REF: ${{ inputs.plugins_ref }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          [[ "$AF_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "plugins_ref must be a full commit sha"; exit 1; }
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          d="$(mktemp -d "$RUNNER_TEMP/af.XXXXXX")"
+          git -C "$d" init -q
+          git -C "$d" fetch -q --depth 1 https://github.com/saldanaj97/plugins.git "$AF_REF"
+          git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          {
+            echo "AF=$d/plugins/agent-factory/bin/agent-factory"
+            echo "AF_SETUP=$d/plugins/agent-factory/ci/setup.sh"
+            echo "AGENT_FACTORY_DATA=$(mktemp -d "$RUNNER_TEMP/af-data.XXXXXX")"
+          } >> "$GITHUB_ENV"
+
+      - name: Check the runner's Python
+        id: py
+        run: |
+          cd "$RUNNER_TEMP"
+          if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+            python3 --version
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Python 3.9 or later on the runner; installing one."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        if: steps.py.outputs.ok != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gh
+        run: |
+          cd "$RUNNER_TEMP"
+          bash "$AF_SETUP"
+
+      # The service-account token reaches this step only.
+      - name: Load the Linear and Notion tokens
+        id: op
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          LINEAR_API_KEY: ${{ inputs.linear_ref }}
+          NOTION_TOKEN: ${{ inputs.notion_ref }}
+
+      - name: Post the recap and the Notion entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINEAR_API_KEY: ${{ steps.op.outputs.LINEAR_API_KEY }}
+          NOTION_TOKEN: ${{ steps.op.outputs.NOTION_TOKEN }}
+          HUB: ${{ inputs.notion_hub }}
+          DB: ${{ inputs.notion_decisions_db }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          args=(--repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA")
+          if [[ -n "$HUB" ]]; then args+=(--hub "$HUB"); fi
+          if [[ -n "$DB" ]]; then args+=(--decisions-db "$DB"); fi
+          python3 "$AF" review ci post-merge "${args[@]}"

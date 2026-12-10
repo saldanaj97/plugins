@@ -18,10 +18,14 @@ from .util import AFError
 TIERS = ("low", "medium", "high", "critical")
 GLOBAL_VERSION = 1
 REPO_POLICY_PATH = ".agents/review-policy.json"
-TOP_KEYS = {"version", "note", "categories", "low_eligible", "low_eligible_add_only"}
+TOP_KEYS = {"version", "note", "categories", "low_eligible", "low_eligible_add_only", "low_limits"}
 LIST_KEYS = ("low_eligible", "low_eligible_add_only")
 CAT_KEYS = {"label", "floor", "paths", "patterns", "critical_patterns", "not_in_tests", "note"}
 PATTERN_REF = re.compile(r"^pattern#(\d+)$")
+# Policy v5 low rules (docs/risk-review.md section 4), global only. code_classes are risk.experimental tags.
+LIMIT_INTS = ("max_lines", "max_files", "no_ci_max_lines", "no_ci_max_files")
+LIMIT_KEYS = {"note", "code_classes", "never_low", *LIMIT_INTS}
+CODE_CLASSES = ("bug_fix", "refactor", "cosmetic_ui", "ui_behavior")  # dependency_update is never low
 MAX_EVIDENCE = 5
 LARGE_LINES = 400
 LARGE_FILES = 10
@@ -80,6 +84,24 @@ def _check(doc, where):
         le = doc.get(key, [])
         if not isinstance(le, list) or not all(isinstance(x, str) for x in le):
             raise AFError(f"{where}: {key} must be a list of strings")
+    lim = doc.get("low_limits")
+    if lim is not None:
+        if not isinstance(lim, dict):
+            raise AFError(f"{where}: low_limits must be an object")
+        extra = set(lim) - LIMIT_KEYS
+        if extra:
+            raise AFError(f"{where}: low_limits: unknown keys {sorted(extra)}; allowed: {sorted(LIMIT_KEYS)}")
+        for k in LIMIT_INTS:
+            v = lim.get(k)
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                raise AFError(f"{where}: low_limits.{k} must be a whole number")
+        for k in ("code_classes", "never_low"):
+            v = lim.get(k, [])
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise AFError(f"{where}: low_limits.{k} must be a list of strings")
+        bad = [c for c in lim.get("code_classes", []) if c not in CODE_CLASSES]
+        if bad:
+            raise AFError(f"{where}: low_limits.code_classes: {bad} can't be low; allowed: {list(CODE_CLASSES)}")
     return doc
 
 
@@ -111,7 +133,10 @@ def merge(global_doc, repo_doc=None):
     # otherwise mark source files as tests and exempt them.
     test_paths = list(global_doc.get("low_eligible_add_only", []))
     low = {k: list(global_doc.get(k, [])) for k in LIST_KEYS}
+    limits = global_doc.get("low_limits")
     warnings = []
+    if repo_doc and "low_limits" in repo_doc:
+        warnings.append("repo policy sets low_limits; ignored, only the global policy sets the low rules")
     if repo_doc:
         for cid, c in repo_doc.get("categories", {}).items():
             if c.get("not_in_tests"):
@@ -138,7 +163,7 @@ def merge(global_doc, repo_doc=None):
         for k in LIST_KEYS:
             low[k] += [x for x in repo_doc.get(k, []) if x not in low[k]]
     return ({"version": global_doc.get("version", GLOBAL_VERSION), "categories": cats, "test_paths": test_paths,
-             **low}, warnings)
+             "low_limits": limits, **low}, warnings)
 
 
 # ------------------------------------------------------------------ globs
@@ -364,7 +389,22 @@ def floor_files(files, policy, max_evidence=MAX_EVIDENCE):
         return f["removed"] == 0 and any(path_matches(f["path"], pat)
                                          for pat in policy.get("low_eligible_add_only", []))
 
-    low_eligible = bool(files) and all(eligible(f) for f in files)
+    # Policy v5: dependency manifests and lockfiles are never low, whatever their file type; any other change
+    # with no category may be low within the size caps when the judge tags its class (review_packet rule 1).
+    lim = policy.get("low_limits") or {}
+    never = [f["path"] for f in files
+             if any(path_matches(p, g) for p in (f["path"], f.get("old_path")) if p for g in lim.get("never_low", []))]
+
+    def code_ok(f):
+        if any(path_matches(f["path"], pat) for pat in policy.get("low_eligible_add_only", [])):
+            return f["removed"] == 0  # tests stay add-only: pruning them weakens validation
+        return not f["binary"]
+
+    changed = additions + deletions
+    low_eligible = bool(files) and not never and all(eligible(f) for f in files)
+    low_code_eligible = bool(lim) and bool(files) and not never and result == "low" \
+        and all(eligible(f) or code_ok(f) for f in files) \
+        and changed <= lim["max_lines"] and len(files) <= lim["max_files"]
     large = additions + deletions > LARGE_LINES or len(text_files) > LARGE_FILES
     if result != "low":
         prior = result
@@ -381,6 +421,10 @@ def floor_files(files, policy, max_evidence=MAX_EVIDENCE):
         "additions": additions,
         "deletions": deletions,
         "low_eligible": low_eligible,
+        "low_code_eligible": low_code_eligible,
+        "never_low": never[:MAX_EVIDENCE],
+        "changed_lines": changed,
+        "low_limits": dict(lim) if lim else None,
         "large": large,
         "paths": [f["path"] for f in files],
     }

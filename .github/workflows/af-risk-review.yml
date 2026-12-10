@@ -1,0 +1,198 @@
+# Agent-factory risk review, untrusted half (plugins/agent-factory/docs/risk-review.md section 9).
+#
+# A repository calls this from its own pull_request workflow, so it runs with the PR's copy of the caller: the
+# workflow token is read-only and the only secret it loads is the Claude token. Claude reviews the PR head with the
+# autoreview checklist, writes a review packet and findings as structured output, and may edit the working tree once
+# (no earlier CI fix commit on the PR). The artifact (review.json, fix.patch) goes to the trusted af-risk-gate
+# workflow, which checks all of it again before posting, pushing or merging anything.
+name: af-risk-review
+
+on:
+  workflow_call:
+    inputs:
+      plugins_ref:
+        description: The saldanaj97/plugins commit (full sha) this workflow is pinned to; the CLI runs from it.
+        type: string
+        required: true
+      runs_on:
+        description: JSON list of runner labels.
+        type: string
+        default: '["self-hosted"]'
+      fix:
+        description: Let the review push one fix commit per PR (through the trusted gate).
+        type: boolean
+        default: true
+      claude_oauth_ref:
+        description: 1Password reference of the Claude Code OAuth token.
+        type: string
+        default: op://CI/claude-code-oauth/credential
+      max_turns:
+        type: number
+        default: 80
+      security_model:
+        description: >-
+          Model of the security review, which runs only when the floor matches auth, security-privacy, secrets,
+          payments or data-integrity.
+        type: string
+        default: opus
+      timeout_minutes:
+        description: Job timeout; covers the security review (at most 20 minutes) and the main review.
+        type: number
+        default: 55
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  review:
+    # Same-repo, ready pull requests only: a fork PR must never run on a self-hosted runner.
+    if: >-
+      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    # Also set by the caller; here too so any caller gets it: a new push cancels the review of the old head.
+    concurrency:
+      group: af-risk-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Fetch agent-factory at the pinned commit
+        env:
+          AF_REF: ${{ inputs.plugins_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$AF_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "plugins_ref must be a full commit sha"; exit 1; }
+          d="$(mktemp -d "$RUNNER_TEMP/af.XXXXXX")"
+          git -C "$d" init -q
+          git -C "$d" fetch -q --depth 1 https://github.com/saldanaj97/plugins.git "$AF_REF"
+          git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          {
+            echo "AF=$d/plugins/agent-factory/bin/agent-factory"
+            echo "AF_SETUP=$d/plugins/agent-factory/ci/setup.sh"
+            echo "AGENT_FACTORY_DATA=$(mktemp -d "$RUNNER_TEMP/af-data.XXXXXX")"
+          } >> "$GITHUB_ENV"
+
+      - name: Check the runner's Python
+        id: py
+        run: |
+          if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+            python3 --version
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Python 3.9 or later on the runner; installing one."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python
+        if: steps.py.outputs.ok != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install gh
+        run: bash "$AF_SETUP"
+
+      - name: Check out the pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare the review
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          FIX: ${{ inputs.fix }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$FIX" != "true" ]]; then args+=(--no-fix); fi
+          python3 "$AF" review ci prepare --pr "$PR_URL" --out "$GITHUB_WORKSPACE/.af-ci" \
+            --workspace "$GITHUB_WORKSPACE" --github-output "$GITHUB_OUTPUT" "${args[@]}"
+
+      # The service-account token reaches this step only. It loads the Claude token as a masked step output.
+      - name: Load the Claude token
+        id: op
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_oauth_ref }}
+
+      # Decision 12: a security review when the floor matches auth, security-privacy, secrets, payments or
+      # data-integrity. The prompt is adapted from anthropics/claude-code-security-review (MIT) to read the prepared
+      # diff: Claude Code's built-in /security-review needs Bash(git ...) and an origin/HEAD this one-commit,
+      # no-shell checkout doesn't have. Read-only, before the main review can edit the tree. A failure is recorded,
+      # not fatal: the gate then waits for a person.
+      - name: Security review with Claude
+        id: security
+        if: steps.prep.outputs.security == 'true'
+        continue-on-error: true
+        timeout-minutes: 20
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+        with:
+          claude_code_oauth_token: ${{ steps.op.outputs.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.prep.outputs.security_prompt }}
+          settings: '{"permissions":{"blockWritesOutsideWorkingDirectories":true,"blockReadsOutsideWorkingDirectories":true}}'
+          claude_args: >-
+            --model ${{ inputs.security_model }}
+            --max-turns ${{ inputs.max_turns }}
+            --allowedTools "Read,Grep,Glob"
+            --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task"
+            --json-schema '${{ steps.prep.outputs.security_schema }}'
+
+      # Opus judges and reviews; when the floor is already high, the judge is skipped and Sonnet reviews.
+      # No Bash and no web: Claude reads the inputs and the checkout, and may only edit files inside it.
+      - name: Review with Claude
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+        with:
+          claude_code_oauth_token: ${{ steps.op.outputs.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.prep.outputs.prompt }}
+          settings: '{"permissions":{"blockWritesOutsideWorkingDirectories":true,"blockReadsOutsideWorkingDirectories":true}}'
+          claude_args: >-
+            --model ${{ steps.prep.outputs.model }}
+            --max-turns ${{ inputs.max_turns }}
+            --allowedTools "${{ steps.prep.outputs.allowed_tools }}"
+            --disallowedTools "Bash,WebFetch,WebSearch,Task,NotebookEdit,Edit(/.github/**),Edit(/.af-ci/**),Edit(/.git/**)"
+            --json-schema '${{ steps.prep.outputs.schema }}'
+
+      - name: Collect the review
+        env:
+          STRUCTURED: ${{ steps.claude.outputs.structured_output }}
+          SECURITY: ${{ steps.security.outputs.structured_output }}
+          SECURITY_WANTED: ${{ steps.prep.outputs.security }}
+          FIX_ALLOWED: ${{ steps.prep.outputs.fix_allowed }}
+          MODEL: ${{ steps.prep.outputs.model }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$STRUCTURED" > "$RUNNER_TEMP/af-structured.json"
+          args=()
+          if [[ "$FIX_ALLOWED" == "true" ]]; then args+=(--fix-allowed); fi
+          if [[ "$SECURITY_WANTED" == "true" ]]; then
+            printf '%s' "$SECURITY" > "$RUNNER_TEMP/af-security.json"
+            args+=(--security-wanted --security "$RUNNER_TEMP/af-security.json")
+          fi
+          python3 "$AF" review ci collect --in "$GITHUB_WORKSPACE/.af-ci" --out "$RUNNER_TEMP/af-review" \
+            --structured "$RUNNER_TEMP/af-structured.json" --workspace "$GITHUB_WORKSPACE" --model "$MODEL" \
+            --run-id "$GITHUB_RUN_ID" "${args[@]}"
+
+      - name: Upload the review
+        uses: actions/upload-artifact@v4
+        with:
+          name: af-review
+          path: ${{ runner.temp }}/af-review
+          retention-days: 30
+          if-no-files-found: error

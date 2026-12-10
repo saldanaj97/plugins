@@ -442,8 +442,102 @@ def cmd_prs(a):
     return 2
 
 
+def cmd_review_ci(a):
+    """`review ci`: the GitHub Actions entry point (docs/risk-review.md section 9)."""
+    from . import review_ci as rci
+    if a.ccmd == "prepare":
+        r = rci.prepare(a.pr, a.out, fix=not a.no_fix, workspace=a.workspace)
+        rci.write_outputs(a.github_output, {k: r[k] for k in ("model", "fix_allowed", "floor", "head_sha", "judge",
+                                                              "allowed_tools", "prompt", "schema", "draft",
+                                                              "security", "security_prompt", "security_schema")})
+        _out(f"{r['repo']}#{r['number']} at {r['head_sha'][:12]}: floor {r['floor']}, model {r['model']}, "
+             f"fix {'allowed' if r['fix_allowed'] else 'not allowed'}, security review "
+             f"{'yes' if r['security'] else 'no'}")
+        return 0
+    if a.ccmd == "collect":
+        text = sys.stdin.read() if a.structured == "-" else (Path(a.structured).read_text(encoding="utf-8")
+                                                              if Path(a.structured).is_file() else a.structured)
+        sec = None
+        if a.security_wanted and a.security and Path(a.security).is_file():
+            sec = Path(a.security).read_text(encoding="utf-8")
+        r = rci.collect(text, a.inp, a.out, workspace=a.workspace, fix_allowed=a.fix_allowed, model=a.model,
+                        run_id=a.run_id, security=sec, security_wanted=a.security_wanted)
+        _out(f"collected: judge tier {r['tier']}, {r['findings']} finding(s) (worst {r['max_severity']}), "
+             f"review {'complete' if r['complete'] else 'partial'}, fix patch {'yes' if r['patch'] else 'no'}"
+             + (f"; security review: {len(r['security']['findings'])} finding(s)" if r["security"]["ran"]
+                else f"; security review: {r['security']['error']}" if r["security"]["wanted"] else ""))
+        return 0
+    if a.ccmd == "gate":
+        repo = a.repo
+        number, why = (a.pr, None) if a.pr else rci.pr_from_event(a.event, repo)
+        if not number:
+            _out(f"nothing to gate: {why}")
+            rci.write_outputs(a.github_output, {"action": "none"})
+            return 0
+        r = rci.gate(repo, number, a.review_workflow, mode=a.mode, exclude=a.exclude or (),
+                     not_validation=a.not_validation or (), ci_checks=a.ci_check or (),
+                     wait_reason=a.wait_reason,
+                     cleared_at=a.tripwire_cleared_at, merge_method=a.merge_method, allow_fix=not a.no_fix,
+                     fix_note=a.fix_note, dry_run=a.dry_run, workdir=a.workdir, artifact=a.artifact,
+                     record_only=a.record_only)
+        rci.write_outputs(a.github_output, {"action": r["action"], "pr": r["number"], "head_sha": r.get("head_sha"),
+                                            "branch": r.get("branch"), "patch": r.get("patch"),
+                                            "fix_summary": r.get("fix_summary"), "merge_method": r["merge_method"],
+                                            "tier": r.get("tier"), "verdict": r.get("verdict")})
+        if a.json:
+            _json(r)
+        else:
+            if r.get("skipped"):
+                _out(f"{repo}#{number}: skipped: {r['skipped']}")
+            else:
+                _out(f"{repo}#{number} at {r['head_sha'][:12]}: action {r['action']}"
+                     + (f", risk {r['tier']} (floor {r['floor']}, judge said {r['claimed_tier']}), CI {r['ci']}, "
+                        f"{r['verdict']}" if r.get("tier") else ""))
+                for e in r.get("escalations") or []:
+                    _out("raised: " + e)
+                for x in r["reasons"]:
+                    _out("- " + x)
+                for w in r["writes"]:
+                    _out(w)
+                if a.dry_run and r.get("comment"):
+                    _out("dry run: nothing written. The comment would be:\n\n" + r["comment"])
+        return 0
+    if a.ccmd == "fix-skipped":
+        _out(rci.record_fix_skip(a.repo, a.pr, a.head, a.reason, dry_run=a.dry_run))
+        return 0
+    if a.ccmd == "apply-fix":
+        r = rci.apply_fix(a.clone, a.patch, a.head, a.summary, a.run_url)
+        _out(f"fix committed: {r['commit']} ({r['files']} file(s))")
+        rci.write_outputs(a.github_output, {"commit": r["commit"]})
+        return 0
+    if a.ccmd == "unmark":
+        _out(rci.unmark(a.repo, a.pr))
+        return 0
+    if a.ccmd == "mark-merged":
+        for line in rci.mark_merged(a.repo, a.pr, merge_sha=a.merge_sha, dry_run=a.dry_run):
+            _out(line)
+        return 0
+    if a.ccmd == "post-merge":
+        r = rci.post_merge(a.repo, a.sha, hub=a.hub, decisions_db=a.decisions_db, dry_run=a.dry_run,
+                           linear_key=os.environ.get("LINEAR_API_KEY") or None,
+                           notion_token=os.environ.get("NOTION_TOKEN") or None)
+        if a.json:
+            _json(r)
+        else:
+            if r.get("skipped"):
+                _out(f"skipped: {r['skipped']}")
+            for line in r["lines"]:
+                _out(line)
+            for line in r["failed"]:
+                _out("FAILED " + line)
+        return 1 if r["failed"] else 0
+    return 2
+
+
 def cmd_review(a):
     from . import review
+    if a.rcmd == "ci":
+        return cmd_review_ci(a)
     if a.rcmd == "floor":
         sources = [bool(a.diff), bool(a.base), bool(a.pr), bool(a.paths)]
         if sum(sources) != 1:
@@ -806,7 +900,7 @@ def build_parser():
     x.add_argument("--project", help="only this project's pull requests")
 
     rv = sub.add_parser("review", help="risk-adaptive review (docs/risk-review.md)")
-    rvs = rv.add_subparsers(dest="rcmd", metavar="<floor|record|queue|backtest|sync|calibrate|audit|gate|relax>")
+    rvs = rv.add_subparsers(dest="rcmd", metavar="<floor|record|queue|backtest|sync|calibrate|audit|gate|relax|ci>")
     rvs.required = True
     x = rvs.add_parser("floor", help="the lowest risk tier a change can get under the global and repo policy")
     x.add_argument("--diff", help="a unified diff file, or - for stdin")
@@ -871,6 +965,83 @@ def build_parser():
     x.add_argument("--rule", required=True, help="the relaxation, one line")
     x.add_argument("--why", help="the reason")
     x.add_argument("--json", action="store_true")
+
+    x = rvs.add_parser("ci", help="the GitHub Actions entry point: prepare and collect (untrusted pull_request job), "
+                                  "gate, fix-skipped, apply-fix, mark-merged and post-merge (trusted jobs from the "
+                                  "default branch). See docs/risk-review.md section 9")
+    cis = x.add_subparsers(dest="ccmd", metavar="<prepare|collect|gate|fix-skipped|apply-fix|mark-merged|unmark|post-merge>")
+    cis.required = True
+    y = cis.add_parser("prepare", help="read the PR and its floor; write the review's inputs, prompt and schema")
+    y.add_argument("--pr", required=True)
+    y.add_argument("--out", required=True, help="folder for pr.json, pr.diff, floor.json, prompt.md, schema.json")
+    y.add_argument("--workspace", help="the PR checkout: the inputs folder is added to its .git/info/exclude")
+    y.add_argument("--no-fix", action="store_true", help="the review may not edit files")
+    y.add_argument("--github-output", help="append outputs to this file ($GITHUB_OUTPUT)")
+    y = cis.add_parser("collect", help="check Claude's structured output and write the review artifact")
+    y.add_argument("--in", dest="inp", required=True, help="the prepare folder")
+    y.add_argument("--out", required=True, help="the artifact folder")
+    y.add_argument("--structured", required=True, help="the structured output: a file, - for stdin, or the JSON")
+    y.add_argument("--workspace", default=".", help="the PR checkout (for the fix patch)")
+    y.add_argument("--fix-allowed", action="store_true")
+    y.add_argument("--model")
+    y.add_argument("--run-id")
+    y.add_argument("--security", help="the security review's structured output (a file)")
+    y.add_argument("--security-wanted", action="store_true", help="prepare said this floor needs a security review")
+    y = cis.add_parser("gate", help="record the review of the PR's head (comment, label, inline findings) and "
+                                    "decide: fix, merge or wait; prints action=<fix|merge|none>")
+    y.add_argument("--repo", required=True, help="owner/name")
+    g = y.add_mutually_exclusive_group(required=True)
+    g.add_argument("--pr", type=int)
+    g.add_argument("--event", help="$GITHUB_EVENT_PATH of a workflow_run or workflow_dispatch run")
+    y.add_argument("--review-workflow", required=True, help="the caller workflow path of the review, e.g. "
+                                                            ".github/workflows/risk-review.yml")
+    y.add_argument("--exclude", action="append", help="another workflow path whose checks don't count as CI")
+    y.add_argument("--not-validation", action="append", help="a check name, or app:<slug>, that must not fail but "
+                                                              "doesn't make CI green (a secret scanner)")
+    y.add_argument("--ci-check", action="append", help="a check that validates behavior (name, app:<slug>, "
+                                                        "workflow:<path> or status:<context>); when given, only "
+                                                        "these make CI green")
+    y.add_argument("--wait-reason", help="one more reason to wait, such as a failed merge")
+    y.add_argument("--mode", help="AF_AUTO_MERGE: off, dry-run, low or medium (empty means dry-run)")
+    y.add_argument("--tripwire-cleared-at", help="AF_TRIPWIRE_CLEARED_AT: reverts before it don't count")
+    y.add_argument("--merge-method", default="squash", choices=("squash", "merge", "rebase"))
+    y.add_argument("--no-fix", action="store_true", help="record without pushing a fix")
+    y.add_argument("--fix-note", help="why the fix was not applied (recorded so later runs don't retry)")
+    y.add_argument("--record-only", action="store_true", help="record and gate, but never answer merge")
+    y.add_argument("--artifact", help="a folder already holding the review artifact (local dry runs)")
+    y.add_argument("--workdir")
+    y.add_argument("--dry-run", action="store_true", help="read only: print the comment, write nothing")
+    y.add_argument("--github-output")
+    y.add_argument("--json", action="store_true")
+    y = cis.add_parser("fix-skipped", help="record on the review comment that a head's fix patch did not apply")
+    y.add_argument("--repo", required=True)
+    y.add_argument("--pr", type=int, required=True)
+    y.add_argument("--head", required=True)
+    y.add_argument("--reason", required=True)
+    y.add_argument("--dry-run", action="store_true")
+    y = cis.add_parser("apply-fix", help="check and commit a fix patch in a fresh clone at the reviewed head (no push)")
+    y.add_argument("--clone", required=True)
+    y.add_argument("--patch", required=True)
+    y.add_argument("--head", required=True)
+    y.add_argument("--summary", default="")
+    y.add_argument("--run-url")
+    y.add_argument("--github-output")
+    y = cis.add_parser("mark-merged", help="label a PR the pipeline merged af:auto-merged and update its comment")
+    y.add_argument("--repo", required=True)
+    y.add_argument("--pr", type=int, required=True)
+    y.add_argument("--merge-sha")
+    y.add_argument("--dry-run", action="store_true")
+    y = cis.add_parser("unmark", help="take af:auto-merged off a PR whose CI merge failed")
+    y.add_argument("--repo", required=True)
+    y.add_argument("--pr", type=int, required=True)
+    y = cis.add_parser("post-merge", help="for a push to the default branch: the Linear recap, the Notion Shipped "
+                                          "line and Decisions rows (LINEAR_API_KEY, NOTION_TOKEN from the env)")
+    y.add_argument("--repo", required=True)
+    y.add_argument("--sha", required=True)
+    y.add_argument("--hub", help="the Notion project hub page id")
+    y.add_argument("--decisions-db", help="the Notion Project Decisions database id")
+    y.add_argument("--dry-run", action="store_true")
+    y.add_argument("--json", action="store_true")
 
     vp = sub.add_parser("vcs", help="learn from version control history (opt-in per project: vcs.level)")
     vs = vp.add_subparsers(dest="vcmd", metavar="<sync|handback|show>")

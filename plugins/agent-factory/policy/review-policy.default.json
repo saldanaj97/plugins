@@ -1,6 +1,6 @@
 {
-  "version": 4,
-  "note": "Global review-risk floors. A repository's .agents/review-policy.json may add categories, add paths and patterns, raise floors and add low_eligible paths; it can never lower a floor here. paths are globs on changed files (** spans folders; a glob without / matches the file name anywhere). patterns are case-insensitive regexes on added lines; critical_patterns make the category critical. not_in_tests (global only) names paths and pattern#N entries of a category that don't fire on test files (the low_eligible_add_only globs); critical patterns always fire. low_eligible_add_only paths (tests) count as low-eligible only when the change removes no lines from them: pruning or rewriting tests weakens validation. See docs/risk-review.md.",
+  "version": 5,
+  "note": "Global review-risk floors. A repository's .agents/review-policy.json may add categories, add paths and patterns, raise floors and add low_eligible paths; it can never lower a floor here. paths are globs on changed files (** spans folders; a glob without / matches the file name anywhere). patterns are case-insensitive regexes on added lines; critical_patterns make the category critical. not_in_tests (global only) names paths and pattern#N entries of a category that don't fire on test files (the low_eligible_add_only globs); critical patterns always fire. low_eligible_add_only paths (tests) count as low-eligible only when the change removes no lines from them: pruning or rewriting tests weakens validation. low_limits (global only; a repo value is ignored) holds the v5 low rules: a change outside low_eligible can be low when no category matches, the judge tags it one of code_classes, it is within max_lines changed lines and max_files files, and it changes no never_low file (dependency manifests and lockfiles, which are never low); with no applicable CI check, any low change also needs a clean CI review and the no_ci caps. See docs/risk-review.md.",
   "categories": {
     "auth": {
       "label": "Authentication and authorization",
@@ -61,6 +61,15 @@
       "paths": ["**/.agents/review-policy.json", "**/policy/review-policy*.json", "**/CODEOWNERS", "**/.claude/approvals.yml", "**/.claude/classifiers/**", "**/REVIEW.md", "**/.husky/**", "**/.githooks/**", "**/*quiz*", "**/.pre-commit-config.yaml", "**/.swiftlint.yml", "**/eslint.config.*", "**/.eslintrc*", "**/biome.json", "**/vitest.config.*", "**/jest.config.*", "**/playwright.config.*"],
       "patterns": ["\\b(it|test|describe)\\.skip\\(", "\\bxit\\(|\\bxdescribe\\(", "--no-verify\\b", "\\beslint-disable\\b", "@ts-ignore|@ts-expect-error", "\\bswiftlint:disable\\b"]
     }
+  },
+  "low_limits": {
+    "note": "Policy v5 (2026-12-10). code_classes are risk.experimental tags; dependency_update is never one of them. Test files stay add-only.",
+    "code_classes": ["bug_fix", "refactor", "cosmetic_ui", "ui_behavior"],
+    "max_lines": 300,
+    "max_files": 15,
+    "no_ci_max_lines": 150,
+    "no_ci_max_files": 7,
+    "never_low": ["**/package.json", "**/package-lock.json", "**/npm-shrinkwrap.json", "**/yarn.lock", "**/pnpm-lock.yaml", "**/pnpm-workspace.yaml", "**/bun.lock", "**/bun.lockb", "**/deno.lock", "**/requirements*.txt", "**/constraints*.txt", "**/Pipfile", "**/Pipfile.lock", "**/pyproject.toml", "**/poetry.lock", "**/uv.lock", "**/setup.py", "**/setup.cfg", "**/go.mod", "**/go.sum", "**/Cargo.toml", "**/Cargo.lock", "**/Gemfile", "**/Gemfile.lock", "**/*.gemspec", "**/Podfile", "**/Podfile.lock", "**/Package.swift", "**/Package.resolved", "**/Cartfile", "**/Cartfile.resolved", "**/build.gradle", "**/build.gradle.kts", "**/gradle.lockfile", "**/libs.versions.toml", "**/pom.xml", "**/*.csproj", "**/packages.lock.json", "**/composer.json", "**/composer.lock", "**/mix.exs", "**/mix.lock", "**/.nvmrc", "**/.node-version", "**/.python-version", "**/.tool-versions", "**/renovate.json", "**/dependabot.yml"]
   },
   "low_eligible": ["**/*.md", "**/*.mdx", "**/*.txt", "docs/**", "**/*.png", "**/*.jpg", "**/*.jpeg", "**/*.gif", "**/*.svg", "**/*.webp", "**/*.ico", "**/*.pdf", "**/*.css", "**/*.scss", "**/*.xcassets/**", "**/*.lproj/**", "**/*.xcstrings"],
   "low_eligible_add_only": ["**/test/**", "**/tests/**", "**/__tests__/**", "**/*.test.*", "**/*.spec.*", "**/*Tests/**", "**/*Tests.swift", "**/*.snap"]
