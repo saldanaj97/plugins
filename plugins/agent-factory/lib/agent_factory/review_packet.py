@@ -220,8 +220,9 @@ def low_eligibility_failures(packet, floor_report, vcs_level, ci_green, ci_revie
     """Section 4, rules 1-5 (policy v5). Empty list: the change may be low.
 
     ci_green: True (green), False (not green, v4 callers), or a state from CI_STATES; "none" means no CI check
-    applies to the head. ci_review: the CI review's result, {"ran": bool, "max_severity": none|low|medium|
-    high|critical}, or None when no CI review ran (every local caller): then the no-CI path is closed."""
+    applies to the head. ci_review: the CI review's result, {"ran": bool, "complete": bool, "max_severity":
+    none|low|medium|high|critical}, or None when no CI review ran (every local caller): then the no-CI path is
+    closed."""
     out = []
     lim = floor_report.get("low_limits") or {}
     exp = packet["risk"].get("experimental")
@@ -272,6 +273,8 @@ def _no_ci_failures(packet, floor_report, lim, ci_review) -> list:
     why = []
     if not (ci_review or {}).get("ran"):
         why.append("no CI review ran")
+    elif (ci_review or {}).get("complete") is False:
+        why.append("the CI review did not cover the whole diff")
     else:
         sev = (ci_review or {}).get("max_severity") or "none"
         if sev in MEDIUM_UP:

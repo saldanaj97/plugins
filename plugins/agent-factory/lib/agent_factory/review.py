@@ -271,8 +271,10 @@ def set_label(gh, repo, number, tier, current=None) -> list:
     return done or [f"label kept: {LABEL_PREFIX}{tier}"]
 
 
-def upsert_comment(gh, repo, number, body) -> str:
-    viewer = json.loads(gh(["user"])).get("login")
+def upsert_comment(gh, repo, number, body, viewer=None) -> str:
+    """Create or update viewer's comment carrying the review marker. viewer defaults to the gh user; under a
+    GitHub Actions token, which can't read /user, pass the bot's login (review_ci)."""
+    viewer = viewer or json.loads(gh(["user"])).get("login")
     comments = _lines(gh, f"repos/{repo}/issues/{number}/comments?per_page=100",
                       ".[] | {id: .id, u: .user.login, b: (.body // \"\")} | @json")
     existing = find_review_comment(comments, viewer)
