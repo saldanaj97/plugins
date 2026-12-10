@@ -32,7 +32,7 @@ Keep only issues you confirmed against the code; drop style points, pre-existing
 - `medium`: a real bug on an edge path, a regression with a concrete trigger, or a check the change needs and lacks.
 - `low`: minor: naming, a small leftover, a docs gap.
 
-Each finding has `severity`, `path` (repository-relative), `line` (a line of the new file that the diff shows, added or context; `0` when none fits), a one-line `title`, a `body` that says what is wrong, why and the fix, and `fixed`.
+Each finding has `severity`, `path` (repository-relative), `line` (the line number in the file at the head, counted from the `+start` of its hunk header `@@ -a,b +start,count @@` or read from the checkout; never a position in `pr.diff`; it must be a line the diff shows, added or context; `0` when none fits), a one-line `title`, a `body` that says what is wrong, why and the fix, and `fixed`.
 
 ## 2. Fix
 

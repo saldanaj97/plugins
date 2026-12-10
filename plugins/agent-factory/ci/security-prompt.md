@@ -84,6 +84,6 @@ Never report:
 
 The structured output only:
 
-- `findings`: one entry per vulnerability, most severe first, at most 20. Each has `severity`, `category` (snake case, such as `sql_injection` or `xss`), `path` (repository-relative), `line` (a new-file line the diff shows, or 0), `title` (one line), `description`, `exploit_scenario`, `recommendation` and `confidence` (8 to 10). Never copy a secret, token, key or password into any field; describe it instead.
+- `findings`: one entry per vulnerability, most severe first, at most 20. Each has `severity`, `category` (snake case, such as `sql_injection` or `xss`), `path` (repository-relative), `line` (the line number in the file at the head, from the hunk header's `+start` or the checkout, never a position in `pr.diff`; 0 when unsure), `title` (one line), `description`, `exploit_scenario`, `recommendation` and `confidence` (8 to 10). Never copy a secret, token, key or password into any field; describe it instead.
 - `complete`: true only if you read the whole diff and the code it depends on. List what you couldn't read in `skipped`.
 - An empty `findings` list is a good outcome when the change is safe.
