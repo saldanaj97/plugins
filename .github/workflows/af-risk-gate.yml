@@ -41,6 +41,13 @@ on:
         description: More workflow files whose checks don't count as CI, one per line.
         type: string
         default: ""
+      ci_checks:
+        description: >-
+          The checks that validate behavior, one per line (a check name, app:<slug>, workflow:<path> or
+          status:<context>). When set, only these make CI green; any other check must still not fail or be pending.
+          Empty: every check outside the excluded workflows and ci_not_validation counts.
+        type: string
+        default: ""
       ci_not_validation:
         description: >-
           Checks that must not fail but don't validate behavior (they never make CI green), one per line: a check
@@ -131,18 +138,24 @@ jobs:
           REVIEW_WF: ${{ inputs.review_workflow }}
           EXCLUDE: ${{ inputs.ci_exclude }}
           NOT_VALIDATION: ${{ inputs.ci_not_validation }}
+          CI_CHECKS: ${{ inputs.ci_checks }}
           METHOD: ${{ inputs.merge_method }}
           PR: ${{ inputs.pr }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           args=(--repo "$GITHUB_REPOSITORY" --review-workflow "$REVIEW_WF" --mode "${MODE:-dry-run}"
-                --merge-method "$METHOD" --workdir "$(mktemp -d "$RUNNER_TEMP/af-gate.XXXXXX")"
-                --github-output "$GITHUB_OUTPUT")
-          if [[ -n "$PR" ]]; then args+=(--pr "$PR"); else args+=(--event "$GITHUB_EVENT_PATH"); fi
+                --merge-method "$METHOD")
           if [[ -n "$CLEARED" ]]; then args+=(--tripwire-cleared-at "$CLEARED"); fi
           while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--exclude "$w"); fi; done <<< "$EXCLUDE"
           while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--not-validation "$w"); fi; done <<< "$NOT_VALIDATION"
+          while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--ci-check "$w"); fi; done <<< "$CI_CHECKS"
+          # The same settings for the fallback steps below.
+          f="$(mktemp "$RUNNER_TEMP/af-gate-args.XXXXXX")"
+          printf '%s\0' "${args[@]}" > "$f"
+          echo "AF_GATE_ARGS=$f" >> "$GITHUB_ENV"
+          args+=(--workdir "$(mktemp -d "$RUNNER_TEMP/af-gate.XXXXXX")" --github-output "$GITHUB_OUTPUT")
+          if [[ -n "$PR" ]]; then args+=(--pr "$PR"); else args+=(--event "$GITHUB_EVENT_PATH"); fi
           python3 "$AF" review ci gate "${args[@]}"
 
       - name: Commit the fix in a fresh clone
@@ -172,6 +185,7 @@ jobs:
       - name: Load the merge token
         id: op
         if: (steps.gate.outputs.action == 'fix' && steps.commit.outcome == 'success') || steps.gate.outputs.action == 'merge'
+        continue-on-error: true
         uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
         env:
           OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
@@ -180,7 +194,7 @@ jobs:
       # A push with the PAT (not the workflow token) so the pull_request workflows run on the new head.
       - name: Push the fix
         id: push
-        if: steps.gate.outputs.action == 'fix' && steps.commit.outcome == 'success'
+        if: steps.gate.outputs.action == 'fix' && steps.commit.outcome == 'success' && steps.op.outcome == 'success'
         continue-on-error: true
         env:
           PAT: ${{ steps.op.outputs.AF_MERGE_PAT }}
@@ -196,32 +210,24 @@ jobs:
           echo "Pushed $(git -C "$DIR" rev-parse HEAD) to $BRANCH."
 
       - name: Record the review without the fix
-        if: steps.gate.outputs.action == 'fix' && (steps.commit.outcome != 'success' || steps.push.outcome != 'success')
+        if: >-
+          !cancelled() && steps.gate.outputs.action == 'fix' &&
+          (steps.commit.outcome != 'success' || steps.push.outcome != 'success')
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ steps.gate.outputs.pr }}
-          MODE: ${{ inputs.auto_merge }}
-          CLEARED: ${{ inputs.tripwire_cleared_at }}
-          REVIEW_WF: ${{ inputs.review_workflow }}
-          EXCLUDE: ${{ inputs.ci_exclude }}
-          NOT_VALIDATION: ${{ inputs.ci_not_validation }}
-          METHOD: ${{ inputs.merge_method }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          reason="the fix patch did not apply to the head, or the push failed (see the gate run)"
+          reason="the fix patch did not apply to the head, the merge token did not load, or the push failed (see the gate run)"
           # Records the review without the fix and remembers the skip, so later runs don't retry it. Record only:
           # a merge waits for the next run of this workflow.
-          args=(--repo "$GITHUB_REPOSITORY" --pr "$PR" --review-workflow "$REVIEW_WF" --mode "${MODE:-dry-run}"
-                --merge-method "$METHOD" --no-fix --fix-note "$reason" --record-only)
-          if [[ -n "$CLEARED" ]]; then args+=(--tripwire-cleared-at "$CLEARED"); fi
-          while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--exclude "$w"); fi; done <<< "$EXCLUDE"
-          while IFS= read -r w; do if [[ -n "$w" ]]; then args+=(--not-validation "$w"); fi; done <<< "$NOT_VALIDATION"
-          python3 "$AF" review ci gate "${args[@]}"
+          mapfile -d '' args < "$AF_GATE_ARGS"
+          python3 "$AF" review ci gate "${args[@]}" --pr "$PR" --no-fix --fix-note "$reason" --record-only
 
       - name: Merge
         id: merge
-        if: steps.gate.outputs.action == 'merge'
+        if: steps.gate.outputs.action == 'merge' && steps.op.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.op.outputs.AF_MERGE_PAT }}
           PR: ${{ steps.gate.outputs.pr }}
@@ -242,3 +248,19 @@ jobs:
           cd "$RUNNER_TEMP"
           sha="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .merge_commit_sha)"
           python3 "$AF" review ci mark-merged --repo "$GITHUB_REPOSITORY" --pr "$PR" --merge-sha "$sha"
+
+      # The gate labelled the PR af:auto-merged before the merge (so the tripwire sees every CI merge); a merge
+      # that didn't happen takes the label off and records why, and waits for a person or the next gate run.
+      - name: Record a failed merge
+        if: "!cancelled() && steps.gate.outputs.action == 'merge' && steps.merge.outcome != 'success'"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.gate.outputs.pr }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 "$AF" review ci unmark --repo "$GITHUB_REPOSITORY" --pr "$PR"
+          mapfile -d '' args < "$AF_GATE_ARGS"
+          python3 "$AF" review ci gate "${args[@]}" --pr "$PR" --no-fix --record-only \
+            --wait-reason "the CI merge failed or its token did not load ($RUN_URL); re-run the gate once that is fixed"

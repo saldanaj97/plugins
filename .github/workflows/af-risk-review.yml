@@ -45,6 +45,10 @@ jobs:
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ fromJSON(inputs.runs_on) }}
+    # Also set by the caller; here too so any caller gets it: a new push cancels the review of the old head.
+    concurrency:
+      group: af-risk-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
       contents: read
@@ -125,7 +129,7 @@ jobs:
           claude_code_oauth_token: ${{ steps.op.outputs.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           prompt: ${{ steps.prep.outputs.prompt }}
-          settings: '{"permissions":{"blockWritesOutsideWorkingDirectories":true}}'
+          settings: '{"permissions":{"blockWritesOutsideWorkingDirectories":true,"blockReadsOutsideWorkingDirectories":true}}'
           claude_args: >-
             --model ${{ steps.prep.outputs.model }}
             --max-turns ${{ inputs.max_turns }}

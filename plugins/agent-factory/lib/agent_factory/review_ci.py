@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -375,9 +376,61 @@ def new_side_lines(diff_text) -> dict:
     return out
 
 
+def _git_patch_paths(patch):
+    """The paths git itself would touch with this patch (`git apply --numstat`), or None when git can't read it.
+    Header lines alone can lie: a traditional `---`/`+++` section, or `---` lines naming another file than the
+    `diff --git` header, still apply."""
+    d = Path(tempfile.mkdtemp(prefix="af-patch-"))
+    try:
+        f = d / "fix.patch"
+        f.write_bytes(patch.encode("utf-8"))
+        r = subprocess.run(["git", "apply", "--numstat", "-z", str(f)], cwd=d, env=_git_env(), capture_output=True)
+        if r.returncode != 0:
+            return None
+        parts = r.stdout.decode("utf-8", "replace").split("\0")
+        paths, binary, i = [], False, 0
+        while i < len(parts):
+            rec = parts[i]
+            if not rec:
+                i += 1
+                continue
+            cols = rec.split("\t")
+            if len(cols) == 3 and cols[2] == "":  # rename or copy: the two paths follow as their own fields
+                paths += [x for x in parts[i + 1:i + 3] if x]
+                i += 3
+            else:
+                paths.append(cols[-1])
+                i += 1
+            binary = binary or cols[0] == "-"
+        return {"paths": paths, "binary": binary}
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _forbidden_globs(policy):
+    globs = list(FIX_FORBIDDEN)
+    for cid in FIX_FORBIDDEN_CATEGORIES:
+        globs += (policy["categories"].get(cid) or {}).get("paths", [])
+    return globs
+
+
+def _path_problems(paths, policy) -> list:
+    problems = []
+    if len(set(paths)) > MAX_PATCH_FILES:
+        problems.append(f"the patch touches more than {MAX_PATCH_FILES} files")
+    globs = _forbidden_globs(policy)
+    for p in sorted(set(paths)):
+        if p.startswith("/") or ".." in p.split("/") or "\\" in p:
+            problems.append(f"{p}: not a plain repository path")
+        elif any(rp.path_matches(p, g) for g in globs):
+            problems.append(f"{p}: CI fixes may not touch CI, policy, agent, secret or infrastructure files")
+    return problems
+
+
 def patch_problems(patch, policy) -> list:
     """Why a fix patch can't be applied by CI, or [] when it can: only edits of regular text files and new
-    regular files, nothing in .github/, the review's inputs, policy, agent, secret or infra files."""
+    regular files, nothing in .github/, the review's inputs, policy, agent, secret or infra files. Checks the
+    paths both in the headers and as git reads them; apply_fix checks what was actually staged as well."""
     problems = []
     if len(patch.encode("utf-8")) > MAX_PATCH:
         problems.append(f"the patch is over {MAX_PATCH // 1000} KB")
@@ -401,16 +454,16 @@ def patch_problems(patch, policy) -> list:
     paths = sorted(set(paths))
     if not paths:
         problems.append("the patch changes no file")
-    if len(paths) > MAX_PATCH_FILES:
-        problems.append(f"the patch touches more than {MAX_PATCH_FILES} files")
-    globs = list(FIX_FORBIDDEN)
-    for cid in FIX_FORBIDDEN_CATEGORIES:
-        globs += (policy["categories"].get(cid) or {}).get("paths", [])
-    for p in paths:
-        if p.startswith("/") or ".." in p.split("/") or "\\" in p:
-            problems.append(f"{p}: not a plain repository path")
-        elif any(rp.path_matches(p, g) for g in globs):
-            problems.append(f"{p}: CI fixes may not touch CI, policy, agent, secret or infrastructure files")
+    seen = _git_patch_paths(patch) if paths else None
+    if paths and seen is None:
+        problems.append("git can't read the patch")
+    elif seen:
+        if seen["binary"]:
+            problems.append("the patch changes a binary file")
+        if set(seen["paths"]) - set(paths):
+            problems.append("the patch changes files its `diff --git` headers don't name")
+        paths = sorted(set(paths) | set(seen["paths"]))
+    problems += _path_problems(paths, policy)
     return sorted(set(problems))
 
 
@@ -422,22 +475,40 @@ def _policy(pol_text, where):
 
 # ------------------------------------------------------------------ GitHub reads (trusted half)
 
-def _validates(c, not_validation) -> bool:
-    return not (c["name"] in not_validation or (c.get("app") and f"app:{c['app']}" in not_validation))
+def _check_keys(c) -> set:
+    keys = {c["name"]}
+    if c.get("app"):
+        keys.add(f"app:{c['app']}")
+    if c.get("workflow"):
+        keys.add(f"workflow:{c['workflow']}")
+    if c.get("kind") == "status":
+        keys.add(f"status:{c['name']}")
+    return keys
 
 
-def ci_state(gh, repo, sha, exclude=(), not_validation=()) -> dict:
+def _validates(c, not_validation, only=()) -> bool:
+    keys = _check_keys(c)
+    if keys & set(not_validation):
+        return False
+    return bool(keys & set(only)) if only else True
+
+
+def ci_state(gh, repo, sha, exclude=(), not_validation=(), only=()) -> dict:
     """CI on a head, leaving out this pipeline's own workflows (`exclude`: workflow file paths).
 
     `not_validation` names checks that must not fail but don't validate behavior (a check name, or app:<slug>,
-    such as app:gitguardian for a secret scanner): they never make CI green.
+    such as app:gitguardian for a secret scanner): they never make CI green. `only`, when given, lists the checks
+    that do validate (check names, app:<slug>, workflow:<path>, status:<context>); every other check must
+    still not fail or be pending, but can't make CI green.
     state: green (a validating check passed, nothing failed or pending), none (no validating check ran: no CI
     applies), pending, failed, or unknown (an error, or more runs than one page shows)."""
     exclude = {e.strip() for e in exclude if e and e.strip()}
     not_validation = {n.strip() for n in not_validation if n and n.strip()}
+    only = {n.strip() for n in only if n and n.strip()}
     try:
         wruns = (_j(gh, f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100") or {}).get("workflow_runs") or []
-        skip = {r.get("check_suite_id") for r in wruns if str(r.get("path") or "").split("@")[0] in exclude}
+        suite_path = {r.get("check_suite_id"): str(r.get("path") or "").split("@")[0] for r in wruns}
+        skip = {sid for sid, path in suite_path.items() if path in exclude}
         got = _j(gh, f"repos/{repo}/commits/{sha}/check-runs?per_page=100") or {}
         status = _j(gh, f"repos/{repo}/commits/{sha}/status") or {}
     except (AFError, ValueError, AttributeError, TypeError) as e:
@@ -447,21 +518,22 @@ def ci_state(gh, repo, sha, exclude=(), not_validation=()) -> dict:
         return {"state": "unknown", "checks": [], "detail": "more check runs than one page shows"}
     mine = [r for r in runs if (r.get("check_suite") or {}).get("id") not in skip]
     checks = [{"name": r.get("name") or "?", "status": r.get("status"), "conclusion": r.get("conclusion"),
-               "app": (r.get("app") or {}).get("slug")} for r in mine]
+               "app": (r.get("app") or {}).get("slug"), "kind": "check",
+               "workflow": suite_path.get((r.get("check_suite") or {}).get("id"))} for r in mine]
     statuses = status.get("statuses") or []
     checks += [{"name": s.get("context") or "?", "status": "completed" if s.get("state") != "pending" else "pending",
-                "conclusion": {"success": "success", "pending": None}.get(s.get("state"), "failure")}
-               for s in statuses]
+                "conclusion": {"success": "success", "pending": None}.get(s.get("state"), "failure"),
+                "kind": "status"} for s in statuses]
     if any(c["status"] == "completed" and c["conclusion"] not in GREEN for c in checks):
         state = "failed"
     elif any(c["status"] != "completed" for c in checks):
         state = "pending"
-    elif any(c["conclusion"] == "success" and _validates(c, not_validation) for c in checks):
+    elif any(c["conclusion"] == "success" and _validates(c, not_validation, only) for c in checks):
         state = "green"
     else:
         state = "none"  # no validating check ran, or all were skipped: no CI applies to this head
     for c in checks:
-        c["validates"] = _validates(c, not_validation)
+        c["validates"] = _validates(c, not_validation, only)
     return {"state": state, "checks": checks, "detail": ""}
 
 
@@ -635,12 +707,13 @@ def pr_from_event(event_path, repo, gh=None):
 
 def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=(), cleared_at=None, merge_method="squash",
          allow_fix=True, fix_note=None, dry_run=False, gh=None, now=None, workdir=None, artifact=None,
-         record_only=False) -> dict:
+         record_only=False, ci_checks=(), wait_reason=None) -> dict:
     """Record the review of the PR's current head and decide: fix, merge or wait. Writes to GitHub with the
     workflow token only (comment, label, inline findings), never with the merge PAT, and nothing on dry_run.
     `artifact` is a folder already holding the review artifact (tests and local dry runs); otherwise the newest
     successful review run for the head is found and its artifact downloaded. record_only never merges (the
-    fallback after a failed fix push): a passing gate then says the next run merges."""
+    fallback after a failed fix push or merge): a passing gate then says the next run merges. wait_reason is
+    one more reason to wait (a failed merge). ci_checks, when given, are the only checks that make CI green."""
     gh = _gh(gh)
     mode = (mode or DEFAULT_MODE).strip().lower()
     mode_note = None
@@ -696,6 +769,8 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
             problems.append("an earlier run could not apply it: " + str(blob["fix_skipped"].get("reason"))[:200])
         if not allow_fix:
             problems.append(fix_note or "fixing is turned off for this run")
+        if mode == "off":
+            problems.append("AF_AUTO_MERGE is off, so CI pushes no fix")
         if not problems:
             (work / "fix.patch").write_text(patch, encoding="utf-8")
             out.update(action="fix", patch=str(work / "fix.patch"), fix_summary=rev["fix"]["summary"] or "CI review fix")
@@ -712,7 +787,8 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
 
     # Record: floor from GitHub, CI from GitHub, the rules from review_packet.
     report = review.floor_report(diff, pol_text, where)
-    ci = ci_state(gh, repo, head, exclude=[review_workflow, *exclude], not_validation=not_validation)
+    ci = ci_state(gh, repo, head, exclude=[review_workflow, *exclude], not_validation=not_validation,
+                  only=ci_checks)
     packet = rev["packet"]
     packet["validation"]["checks"] = [
         {"name": c["name"][:120] + ("" if c["validates"] else " (not validation)"), "source": "ci",
@@ -737,6 +813,12 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
         reasons.append("AF_AUTO_MERGE is off")
     elif tier not in allowed:
         reasons.append(f"risk `{tier}`: CI merges only {' and '.join(allowed)} (AF_AUTO_MERGE={mode})")
+    base = ((pr.get("base") or {}).get("ref") or "")
+    default = ((pr.get("base") or {}).get("repo") or {}).get("default_branch")
+    if not default or base != default:
+        reasons.append(f"the base is `{base or '?'}`, not the default branch `{default or '?'}`")
+    if wait_reason:
+        reasons.append(str(wait_reason)[:300])
     ms = (pr.get("mergeable_state") or "unknown").lower()
     if ms not in MERGEABLE:
         reasons.append(f"GitHub's merge state is `{ms}` (conflicts, behind, blocked or not computed yet)")
@@ -766,6 +848,8 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
         unresolved = None
         reasons.append(f"could not read review threads: {str(e)[:150]}")
     else:
+        if unresolved is None:
+            reasons.append("more review threads than one page shows: can't tell whether all are resolved")
         unresolved = (unresolved or 0) + (posted["new"] if dry_run else 0)
         if unresolved:
             reasons.append(f"{unresolved} review thread(s) unresolved")
@@ -794,7 +878,21 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
     if not dry_run:
         out["writes"].append(review.upsert_comment(gh, repo, number, body, viewer=BOT))
         out["writes"] += review.set_label(gh, repo, number, tier)
+        if out["action"] == "merge":
+            # Labelled before the merge, so the tripwire sees every CI merge even if a later step dies.
+            gh([f"repos/{repo}/issues/{number}/labels", "-X", "POST", "-f", f"labels[]={AUTO_LABEL}"])
+            out["writes"].append(f"label added: {AUTO_LABEL}")
     return out
+
+
+def unmark(repo, number, gh=None) -> str:
+    """After a failed CI merge: take the af:auto-merged label off again."""
+    try:
+        _gh(gh)([f"repos/{repo}/issues/{number}/labels/{quote(AUTO_LABEL, safe='')}", "-X", "DELETE"])
+    except AFError as e:
+        if "404" not in str(e):
+            raise
+    return f"label removed: {AUTO_LABEL}"
 
 
 def _attach_blob(body, doc) -> str:
@@ -918,6 +1016,10 @@ def apply_fix(clone, patch_file, head_sha, summary, run_url, repo=None) -> dict:
         raise AFError(f"the clone is at {at[:12]}, not the reviewed head {head_sha[:12]}")
     _git(clone, "apply", "--check", "--whitespace=nowarn", str(patch_file))
     _git(clone, "apply", "--index", "--whitespace=nowarn", str(patch_file))
+    staged = _staged_problems(clone)
+    if staged:
+        _git(clone, "reset", "-q", "--hard", head_sha)
+        raise AFError("fix patch refused after applying it: " + "; ".join(staged))
     title = re.sub(r"\s+", " ", summary or "apply the CI review's fix").strip()[:72]
     msg = (f"fix: {title}\n\nOne fix commit from the CI risk review of {head_sha[:12]}. The new head is reviewed "
            f"again; CI pushes no further fix to this pull request.\n\n{FIX_TRAILER}: {run_url or head_sha}\n")
@@ -927,6 +1029,30 @@ def apply_fix(clone, patch_file, head_sha, summary, run_url, repo=None) -> dict:
     sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
     return {"commit": sha, "files": len({p for p in re.findall(r"^diff --git a/(\S+)", patch, re.M)}),
             "output": r.stdout.strip()}
+
+
+def _staged_problems(clone) -> list:
+    """What the applied patch really staged: only modified files whose mode didn't change and new regular
+    files, in allowed paths."""
+    raw = _git(clone, "diff", "--cached", "--raw", "-z", "--no-renames", "HEAD").stdout
+    parts = [x for x in raw.split("\0")]
+    problems, paths, i = [], [], 0
+    while i < len(parts) - 1:
+        meta, path = parts[i], parts[i + 1]
+        i += 2
+        if not meta.startswith(":"):
+            continue
+        old_mode, new_mode, _o, _n, status = meta[1:].split()[:5]
+        paths.append(path)
+        if status == "A" and new_mode != "100644":
+            problems.append(f"{path}: a new file that is not a regular file ({new_mode})")
+        elif status == "M" and (old_mode != new_mode or new_mode in ("120000", "160000")):
+            problems.append(f"{path}: a mode change, symlink or submodule")
+        elif status not in ("A", "M"):
+            problems.append(f"{path}: status {status} (only edits and new files are allowed)")
+    if not paths:
+        problems.append("the patch staged no change")
+    return problems + _path_problems(paths, _policy(None, None))
 
 
 def mark_merged(repo, number, merge_sha=None, gh=None, dry_run=False) -> list:

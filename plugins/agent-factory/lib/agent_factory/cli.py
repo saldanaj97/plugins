@@ -468,7 +468,8 @@ def cmd_review_ci(a):
             rci.write_outputs(a.github_output, {"action": "none"})
             return 0
         r = rci.gate(repo, number, a.review_workflow, mode=a.mode, exclude=a.exclude or (),
-                     not_validation=a.not_validation or (),
+                     not_validation=a.not_validation or (), ci_checks=a.ci_check or (),
+                     wait_reason=a.wait_reason,
                      cleared_at=a.tripwire_cleared_at, merge_method=a.merge_method, allow_fix=not a.no_fix,
                      fix_note=a.fix_note, dry_run=a.dry_run, workdir=a.workdir, artifact=a.artifact,
                      record_only=a.record_only)
@@ -501,6 +502,9 @@ def cmd_review_ci(a):
         r = rci.apply_fix(a.clone, a.patch, a.head, a.summary, a.run_url)
         _out(f"fix committed: {r['commit']} ({r['files']} file(s))")
         rci.write_outputs(a.github_output, {"commit": r["commit"]})
+        return 0
+    if a.ccmd == "unmark":
+        _out(rci.unmark(a.repo, a.pr))
         return 0
     if a.ccmd == "mark-merged":
         for line in rci.mark_merged(a.repo, a.pr, merge_sha=a.merge_sha, dry_run=a.dry_run):
@@ -958,7 +962,7 @@ def build_parser():
     x = rvs.add_parser("ci", help="the GitHub Actions entry point: prepare and collect (untrusted pull_request job), "
                                   "gate, fix-skipped, apply-fix, mark-merged and post-merge (trusted jobs from the "
                                   "default branch). See docs/risk-review.md section 9")
-    cis = x.add_subparsers(dest="ccmd", metavar="<prepare|collect|gate|fix-skipped|apply-fix|mark-merged|post-merge>")
+    cis = x.add_subparsers(dest="ccmd", metavar="<prepare|collect|gate|fix-skipped|apply-fix|mark-merged|unmark|post-merge>")
     cis.required = True
     y = cis.add_parser("prepare", help="read the PR and its floor; write the review's inputs, prompt and schema")
     y.add_argument("--pr", required=True)
@@ -985,6 +989,10 @@ def build_parser():
     y.add_argument("--exclude", action="append", help="another workflow path whose checks don't count as CI")
     y.add_argument("--not-validation", action="append", help="a check name, or app:<slug>, that must not fail but "
                                                               "doesn't make CI green (a secret scanner)")
+    y.add_argument("--ci-check", action="append", help="a check that validates behavior (name, app:<slug>, "
+                                                        "workflow:<path> or status:<context>); when given, only "
+                                                        "these make CI green")
+    y.add_argument("--wait-reason", help="one more reason to wait, such as a failed merge")
     y.add_argument("--mode", help="AF_AUTO_MERGE: off, dry-run, low or medium (empty means dry-run)")
     y.add_argument("--tripwire-cleared-at", help="AF_TRIPWIRE_CLEARED_AT: reverts before it don't count")
     y.add_argument("--merge-method", default="squash", choices=("squash", "merge", "rebase"))
@@ -1014,6 +1022,9 @@ def build_parser():
     y.add_argument("--pr", type=int, required=True)
     y.add_argument("--merge-sha")
     y.add_argument("--dry-run", action="store_true")
+    y = cis.add_parser("unmark", help="take af:auto-merged off a PR whose CI merge failed")
+    y.add_argument("--repo", required=True)
+    y.add_argument("--pr", type=int, required=True)
     y = cis.add_parser("post-merge", help="for a push to the default branch: the Linear recap, the Notion Shipped "
                                           "line and Decisions rows (LINEAR_API_KEY, NOTION_TOKEN from the env)")
     y.add_argument("--repo", required=True)
