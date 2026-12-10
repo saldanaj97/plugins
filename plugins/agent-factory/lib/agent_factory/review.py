@@ -113,6 +113,7 @@ def floor_report(diff_text, repo_policy_text=None, repo_policy_where=None, globa
         out["paths"] = [f["path"] for f in files if not f["planned_probe"]]
         out["prior"] = rp.higher(out["prior"], "medium")  # nothing is validated or low-eligible before a diff
         out["low_eligible"] = False
+        out["low_code_eligible"] = False
     else:
         out = rp.floor(diff_text, policy)
         sized = _size_floor(rp.parse_diff(diff_text), policy)

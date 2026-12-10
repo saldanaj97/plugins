@@ -20,7 +20,8 @@ TOP_KEYS = {"schema", "pr", "classified_at", "policy", "risk", "intent", "decisi
             "regressions", "concerns", "audit"}
 PR_KEYS = {"repo", "number", "url", "title", "author", "base", "head_sha", "factory"}
 RISK_KEYS = {"tier", "floor", "confidence", "categories", "factors", "rationale", "escalations", "experimental"}
-# Experimental low candidates (section 4), tracked apart in calibration. A tag only: no rule reads it.
+# Experimental low candidates (section 4), tracked apart in calibration. Since policy v5, rule 1 reads the tag: a
+# change outside low_eligible can be low only when it is one of the policy's low_limits.code_classes.
 EXPERIMENTAL = ("bug_fix", "dependency_update", "refactor", "cosmetic_ui", "ui_behavior")
 FACTORS = ("blast_radius", "reversibility", "complexity", "test_coverage", "uncertainty")
 RATINGS = ("low", "medium", "high")
@@ -29,7 +30,12 @@ CHECK_SOURCES = ("ci", "classifier", "lead-eng")
 CHECK_RESULTS = ("pass", "fail", "not_run")
 ACCEPT_STATUS = ("pass", "fail", "unchecked")
 SEVERITIES = ("critical", "high", "medium", "low")
-VCS_RECORDS_DEFECTS = ("local", "factory-prs", "all")
+# Rule 5: escaped defects are recorded. "ci" is the GitHub Actions pipeline's revert tracking (tripwires on
+# af:auto-merged PRs), which counts since policy v5; only the CI entry point passes it.
+VCS_RECORDS_DEFECTS = ("local", "factory-prs", "all", "ci")
+# Rule 2's CI state. A bool from older callers means green (True) or unknown (False).
+CI_STATES = ("green", "none", "pending", "failed", "unknown")
+MEDIUM_UP = ("medium", "high", "critical")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
@@ -204,19 +210,52 @@ def _raise_one(tier):
     return TIERS[min(rank(tier) + 1, len(TIERS) - 1)]
 
 
-def low_eligibility_failures(packet, floor_report, vcs_level, ci_green) -> list:
-    """Section 4, rules 1-5. Empty list: the change may be low."""
+def _ci_state(value) -> str:
+    if value is True:
+        return "green"
+    return value if value in CI_STATES else "unknown"
+
+
+def low_eligibility_failures(packet, floor_report, vcs_level, ci_green, ci_review=None) -> list:
+    """Section 4, rules 1-5 (policy v5). Empty list: the change may be low.
+
+    ci_green: True (green), False (not green, v4 callers), or a state from CI_STATES; "none" means no CI check
+    applies to the head. ci_review: the CI review's result, {"ran": bool, "max_severity": none|low|medium|
+    high|critical}, or None when no CI review ran (every local caller): then the no-CI path is closed."""
     out = []
-    if floor_report["floor"] != "low" or not floor_report["low_eligible"]:
+    lim = floor_report.get("low_limits") or {}
+    exp = packet["risk"].get("experimental")
+    classes = tuple(lim.get("code_classes") or ())
+    if floor_report["floor"] != "low":
+        out.append("rule 1: a protected category matched")
+    elif floor_report.get("never_low"):
+        out.append("rule 1: a dependency manifest or lockfile changed ("
+                   + ", ".join(floor_report["never_low"][:3]) + "); dependency updates are never low")
+    elif floor_report["low_eligible"]:
+        pass
+    elif not lim:
         out.append("rule 1: a category matched or a file is not low-eligible")
+    elif not floor_report.get("low_code_eligible"):
+        out.append(f"rule 1: a file is not low-eligible, and the change is over {lim['max_lines']} changed lines or "
+                   f"{lim['max_files']} files, prunes tests, or has a binary file")
+    elif exp not in classes:
+        out.append(f"rule 1: a code change can be low only as {', '.join(classes)} (judge tagged {exp or 'none'})")
     val = packet["validation"]
     checks = val.get("checks") or []
     classifier_pass = val["independent"] is True and any(
         c["source"] == "classifier" and c["result"] == "pass" for c in checks)
     if any(c["result"] == "fail" for c in checks):
         out.append("rule 2: a check failed")
-    elif not (ci_green or classifier_pass):
-        out.append("rule 2: no independent validation (CI not green on the head, no classifier check passed)")
+    elif not classifier_pass:
+        state = _ci_state(ci_green)
+        if state == "none":
+            out += _no_ci_failures(packet, floor_report, lim, ci_review)
+        elif state == "pending":
+            out.append("rule 2: CI is still running on the head")
+        elif state == "failed":
+            out.append("rule 2: a CI check failed on the head")
+        elif state != "green":
+            out.append("rule 2: no independent validation (CI not green on the head, no classifier check passed)")
     if any(c["severity"] in ("critical", "high") for c in packet.get("concerns") or []):
         out.append("rule 3: an unresolved critical or high concern")
     if packet["risk"]["confidence"] != "high":
@@ -226,13 +265,41 @@ def low_eligibility_failures(packet, floor_report, vcs_level, ci_green) -> list:
     return out
 
 
-def apply_rules(packet, floor_report, vcs_level, ci_green=False):
+def _no_ci_failures(packet, floor_report, lim, ci_review) -> list:
+    """Rule 2 when no CI check applies (policy v5): a clean CI review, high confidence and half the size cap."""
+    if not lim:
+        return ["rule 2: no CI check applies to the head, and this policy has no no-CI rule"]
+    why = []
+    if not (ci_review or {}).get("ran"):
+        why.append("no CI review ran")
+    else:
+        sev = (ci_review or {}).get("max_severity") or "none"
+        if sev in MEDIUM_UP:
+            why.append(f"the CI review found a {sev} issue")
+    worst = [c["severity"] for c in packet.get("concerns") or [] if c["severity"] in MEDIUM_UP]
+    if worst:
+        why.append(f"the packet has a {worst[0]} concern")
+    if packet["risk"]["confidence"] != "high":
+        why.append("confidence is not high")
+    lines = floor_report.get("changed_lines")
+    if lines is None:
+        lines = (floor_report.get("additions") or 0) + (floor_report.get("deletions") or 0)
+    files = floor_report.get("files") or 0
+    if lines > lim["no_ci_max_lines"] or files > lim["no_ci_max_files"]:
+        why.append(f"{lines} lines in {files} files is over {lim['no_ci_max_lines']} lines or "
+                   f"{lim['no_ci_max_files']} files")
+    return ["rule 2: no CI check applies to the head, and " + "; ".join(why)] if why else []
+
+
+def apply_rules(packet, floor_report, vcs_level, ci_green=False, ci_review=None):
     """A copy of the validated packet with the recomputed floor and the final tier.
 
     Order: the judge's tier is raised to the floor (what a well-formed packet would have said), then
     confidence (low: one step up; medium: low becomes medium), then low eligibility (a low that fails
     any rule becomes medium). The tier never goes down. ci_green may be a callable, called only when
-    the low rules are reached, so GitHub is asked about checks only when it matters."""
+    the low rules are reached, so GitHub is asked about checks only when it matters; it returns a bool or a
+    CI_STATES value. ci_review is the CI review's result (see low_eligibility_failures); None closes the no-CI
+    path."""
     p = copy.deepcopy(packet)
     risk = p["risk"]
     esc = []
@@ -250,8 +317,8 @@ def apply_rules(packet, floor_report, vcs_level, ci_green=False):
         esc.append("confidence medium: low -> medium")
         tier = "medium"
     if tier == "low":
-        green = ci_green() if callable(ci_green) else bool(ci_green)
-        fails = low_eligibility_failures(p, floor_report, vcs_level, green)
+        green = ci_green() if callable(ci_green) else ci_green
+        fails = low_eligibility_failures(p, floor_report, vcs_level, green, ci_review)
         if fails:
             esc.append("low not eligible: low -> medium (" + "; ".join(fails) + ")")
             tier = "medium"
