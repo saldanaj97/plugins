@@ -1411,7 +1411,10 @@ def linear_recap(api_key, keys, body, pr_url, dry_run=False) -> str:
         issue = (got.get("data") or {}).get("issue")
         if not issue:
             continue
-        if any(pr_url in (c.get("body") or "") for c in ((issue.get("comments") or {}).get("nodes") or [])):
+        # Only this pipeline's own recap counts: a session's recap usually links the PR too, before it merges.
+        mine = f"]({pr_url})"
+        if any("**Merged:**" in (c.get("body") or "") and mine in (c.get("body") or "")
+               for c in ((issue.get("comments") or {}).get("nodes") or [])):
             return f"linear: recap already on {issue['identifier']}"
         if dry_run:
             return f"dry run: would post the recap on {issue['identifier']}"
