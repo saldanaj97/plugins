@@ -298,6 +298,16 @@ class RequiredChecksTest(GateCase):
         gh.diff = AFError("diff unavailable")
         self.assertIn("diff unavailable", str(self.local(gh)["reasons"]))
 
+    def test_header_like_hunk_text_still_exceeds_the_no_ci_limit(self):
+        # Git adds 150 lines. The original parser counts another addition after U+0085.
+        gh = ChecksGH()
+        content = "++ x\x85+extra\n" + "ordinary\n" * 149
+        gh.diff = git_diff_for_paths(self.tmp, APP, content=content)
+        self.assertIn("+1,150 @@", gh.diff)
+        ci = self.hosted(gh)
+        self.assertEqual((ci["floor"], ci["tier"], ci["action"]), ("low", "medium", "none"))
+        self.assertIn("151 lines", str(ci["escalations"]))
+
     def test_ticket_base_tip_change_depends_on_current_policy(self):
         gh = ChecksGH()
         self.assertTrue(self.local(gh)["allowed"])
@@ -315,9 +325,11 @@ class RequiredChecksTest(GateCase):
                 if rerun:
                     gh.old_jobs = [job("failure")]
                 self.both(gh)
+                start = len(gh.calls)
                 with mock.patch.object(prs, "_gh", gh):
                     self.assertIsNone(review_gate.check_ticket("o/r", 12, SHA))
-                self.assertTrue(gh.timeouts)
+                self.assertIn("repos/o/r/check-suites/2/check-runs",
+                              [urlsplit(args[0]).path for args in gh.calls[start:]])
         gh.jobs.append(job("failure"))  # distinct job, same name
         self.both(gh, CHECK, "failed")
         self.assertFalse(review_gate.ticket_file("o/r", 12).exists())

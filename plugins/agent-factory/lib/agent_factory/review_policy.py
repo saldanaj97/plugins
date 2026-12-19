@@ -9,6 +9,7 @@ Evidence names files, lines and pattern indexes only, never the matched text, so
 is not copied into the packet. Standard library only."""
 from __future__ import annotations
 
+import codecs
 import json
 import re
 from pathlib import Path
@@ -17,6 +18,7 @@ from .util import AFError
 
 TIERS = ("low", "medium", "high", "critical")
 GLOBAL_VERSION = 1
+CONTROL_CHARACTER_PATH = "control_character_path"
 REPO_POLICY_PATH = ".agents/review-policy.json"
 TOP_KEYS = {"version", "note", "categories", "low_eligible", "low_eligible_add_only", "low_limits",
             "required_checks"}
@@ -280,54 +282,13 @@ def _git_header_paths(line):
     return None, None
 
 
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_QUOTED_PATH = re.compile(r'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*"')
-
-
-def _inspect_path(cur, token, prefix=""):
-    """Keep evidence separately: later rename headers overwrite the stored, possibly decoded path."""
-    try:
-        if token.startswith('"') and not _QUOTED_PATH.fullmatch(token):
-            raise ValueError("invalid Git quoting")
-        path = _unquote(token)
-    except ValueError:
-        cur["control_path"] = token  # an undecodable path cannot be certified clean
-        return token
-    if _CONTROL.search(path):
-        cur["control_path"] = path[len(prefix):] if path.startswith(prefix) else path
-    return path
-
-
-def _diff_lines(text):
-    # With core.quotePath=false Git can emit U+0085 literally. splitlines() would eat it.
-    if "\x85" not in text:
-        yield from text.splitlines()
-        return
-    for line in text.split("\n"):
-        if "\x85" in line and line.startswith(("diff --git ", "+++ ", "--- ", "rename ", "copy ")):
-            yield line.rstrip("\r")
-        else:
-            yield from line.splitlines()
-
-
 def parse_diff(text):
     """Unified diff (git format) -> list of {path, old_path, added: [(line_no, text)], removed: int, binary}."""
     files, cur, in_hunk, new_line = [], None, False, 0
-    for raw in _diff_lines(text or ""):
+    for raw in (text or "").splitlines():
         if raw.startswith("diff --git "):
-            cur = {"added": [], "removed": 0, "binary": False}
-            # Either side may be quoted independently, even when the legacy parser returns no paths.
-            rest = raw[len("diff --git "):]
-            if _CONTROL.search(rest):
-                cur["control_path"] = rest
-            for token in re.findall(r'"(?:[^"\\]|\\.)*(?:"|$)', rest):
-                _inspect_path(cur, token, token[1:3])
-            try:
-                a, b = _git_header_paths(raw)
-            except UnicodeError:
-                cur["control_path"] = rest
-                a = b = None
-            cur.update(path=b or a or "", old_path=a)
+            a, b = _git_header_paths(raw)
+            cur = {"path": b or a or "", "old_path": a, "added": [], "removed": 0, "binary": False}
             files.append(cur)
             in_hunk = False
             continue
@@ -337,17 +298,14 @@ def parse_diff(text):
             if raw.startswith("+++ "):
                 p = raw[4:].strip()
                 if p != "/dev/null":
-                    q = _inspect_path(cur, p, "b/")
-                    cur["path"] = q[2:] if q.startswith("b/") else q
+                    cur["path"] = _unquote(p)[2:] if _unquote(p).startswith("b/") else _unquote(p)
                 continue
             if raw.startswith("--- "):
                 p = raw[4:].strip()
                 if p != "/dev/null":
-                    q = _inspect_path(cur, p, "a/")
+                    q = _unquote(p)
                     cur["old_path"] = q[2:] if q.startswith("a/") else q
                 continue
-            if raw.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
-                _inspect_path(cur, raw.split(" ", 2)[2])
             if raw.startswith("rename from "):
                 cur["old_path"] = raw[len("rename from "):]
                 continue
@@ -378,6 +336,43 @@ def parse_diff(text):
 
 # ------------------------------------------------------------------ floor
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_QUOTED_PATH = re.compile(r'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*"')
+
+
+def _control_paths(text):
+    """Inspect only Git path headers, independently of the line splitting used to score hunks."""
+    names = set()
+    in_header = False
+    for line in (text or "").split("\n"):
+        if line.startswith("diff --git "):
+            in_header = True
+        elif line.startswith("@@ "):
+            in_header = False
+        if not in_header:
+            continue
+        if line.startswith(("--- ", "+++ ")):
+            paths = line[4:].removesuffix("\t")
+        elif line.startswith(("diff --git ", "rename from ", "rename to ", "copy from ", "copy to ")):
+            paths = line.split(" ", 2)[2]
+        else:
+            continue
+        if _CONTROL.search(paths):
+            names.add(paths)
+        for token in re.findall(r'"(?:[^"\\]|\\.)*(?:"|\\?$)', paths):
+            if not _QUOTED_PATH.fullmatch(token):
+                names.add(token)
+                continue
+            try:
+                name = codecs.escape_decode(token[1:-1].encode("utf-8"))[0].decode("utf-8")
+            except UnicodeError:
+                names.add(token)
+                continue
+            if _CONTROL.search(name):
+                names.add(name[2:] if line.startswith(("diff ", "--- ", "+++ ")) and name[1:2] == "/" else name)
+    return names
+
+
 def _compiled(patterns):
     return [re.compile(p, re.IGNORECASE) for p in patterns]
 
@@ -390,7 +385,7 @@ def floor(diff_text, policy, max_evidence=MAX_EVIDENCE):
         # Fail closed: text that isn't a git diff (plain diff -u, an error page) must not read as "no change".
         raise AFError("the diff has content but no git file headers (diff --git); use git diff or the --base/--pr "
                       "options")
-    return floor_files(files, policy, max_evidence)
+    return floor_files(files, policy, max_evidence, control_paths=_control_paths(diff_text))
 
 
 PLANNED_PROBE = "_planned_"
@@ -432,20 +427,17 @@ def planned_files(paths):
     return out
 
 
-def floor_files(files, policy, max_evidence=MAX_EVIDENCE):
+def floor_files(files, policy, max_evidence=MAX_EVIDENCE, *, control_paths=()):
     """The floor for files already parsed (parse_diff or planned_files)."""
     cats_out = []
     result = "low"
-    controls = []
-    for f in files:
-        suspect = f.get("control_path") or next((p for p in (f["path"], f.get("old_path"))
-                                                if p and _CONTROL.search(p)), None)
-        if suspect:
-            controls.append({"file": repr(suspect), "match": "path", "pattern": "control character"})
+    controls = set(control_paths)
+    controls.update(p for f in files for p in (f["path"], f.get("old_path")) if p and _CONTROL.search(p))
     if controls:
         result = "high"
-        cats_out.append({"id": "control_character_path", "label": "Control character in file path",
-                         "floor": "high", "evidence": controls[:max_evidence], "evidence_count": len(controls)})
+        evidence = [{"file": repr(p), "match": "path", "pattern": "control character"} for p in sorted(controls)]
+        cats_out.append({"id": CONTROL_CHARACTER_PATH, "label": "Control character in file path",
+                         "floor": "high", "evidence": evidence[:max_evidence], "evidence_count": len(controls)})
     test_globs = policy.get("test_paths", [])
     for cid, c in policy["categories"].items():
         evidence = []

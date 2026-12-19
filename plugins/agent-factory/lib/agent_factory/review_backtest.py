@@ -206,7 +206,7 @@ def backtest(gh=None, limit=30, refresh=False, offline=False, global_path=None) 
         set_doc = read_json(backtest_dir() / "set.json", {})
     rows = run(set_doc, global_path)
     labels = read_json(labels_file(), {}) or {}
-    cats = set(rp.load_global(global_path)["categories"])
+    cats = set(rp.load_global(global_path)["categories"]) | {rp.CONTROL_CHARACTER_PATH}
     out = {"set": {repo: {"listed": len(i["listed"]), "error": i.get("error")} for repo, i in set_doc["repos"].items()},
            "rows": rows, **summary(rows)}
     if labels:

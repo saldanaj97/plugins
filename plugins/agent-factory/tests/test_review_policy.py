@@ -21,17 +21,17 @@ def diff_for(path, added=(), removed=0, new=False):
     return "\n".join(lines) + "\n"
 
 
-def git_diff_for_paths(tmp, name, new_name=None, copy=False, quote=True):
+def git_diff_for_paths(tmp, name, new_name=None, copy=False, quote=True, content="hello\n"):
     """Use Git's own path quoting, including the tab after a filename containing spaces."""
     root = Path(tempfile.mkdtemp(dir=tmp))
 
     def git(*args):
         return subprocess.run(["git", "-c", f"core.quotePath={str(quote).lower()}", "-c", "diff.mnemonicPrefix=false",
-                               "-c", "diff.noPrefix=false", *args], cwd=root, capture_output=True, text=True, check=True).stdout
+                               "-c", "diff.noPrefix=false", *args], cwd=root, capture_output=True, check=True).stdout.decode("utf-8")
 
     git("init", "-q")
     (root / name).parent.mkdir(parents=True, exist_ok=True)
-    (root / name).write_text("hello\n")
+    (root / name).write_text(content)
     git("add", "--", name)
     if new_name is None:
         return git("diff", "--cached")
@@ -95,6 +95,15 @@ class FloorTest(FactoryTestCase):
                     report = rp.floor(diff, merged)
                     self.assertEqual((report["floor"], report["low_eligible"], report["low_code_eligible"]),
                                      ("low", False, True))
+
+    def test_literal_separators_in_git_headers(self):
+        for name, expected in (("a\x85b.md", "high"), ('a\u2028"b.md', "low"), ("a\\\u2029b.md", "low"),
+                               ("a\u2028b\x80c.md", "high"), ('a\u2029"b\x85c.md', "high")):
+            with self.subTest(name=name):
+                diff = git_diff_for_paths(self.tmp, name, quote=False)
+                report = review.floor_report(diff)
+                self.assertEqual(report["floor"], expected)
+                self.assertEqual(report["min_size"], "standard" if expected == "high" else "small")
 
     def test_control_path_headers_planned_paths_and_critical_floor(self):
         merged, _ = policy()

@@ -95,8 +95,8 @@ def pr_source(url, gh=None):
     return diff, text, where, info
 
 
-# Files whose risk never forces a checking worker (the user's decision, 2026-12-04): Markdown anywhere,
-# agent instructions included, and anything under .claude/. Their risk tier is unchanged; only size.
+# Markdown and .claude/ normally cannot force a checking worker (2026-12-04).
+# Control characters in paths override this size exemption.
 SIZE_EXEMPT = ("*.md", "**/.claude/**")
 
 
@@ -137,6 +137,8 @@ def floor_report(diff_text, repo_policy_text=None, repo_policy_where=None, globa
         out = rp.floor(diff_text, policy)
         sized = _size_floor(rp.parse_diff(diff_text), policy)
     out["preliminary"] = planned is not None
+    if any(c["id"] == rp.CONTROL_CHARACTER_PATH for c in out["categories"]):
+        sized = out["floor"]  # Applies even to size-exempt names.
     out["min_size"] = min_size(sized)
     out["design_approval"] = out["floor"] == "critical"
     out["policy"] = {"global_version": policy["version"], "repo_policy": repo_policy_where}
