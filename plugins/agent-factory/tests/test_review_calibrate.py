@@ -30,7 +30,7 @@ def stored(repo="o/r", number=12, tier="low", head=SHA, **extra):
     """Write a store doc directly, as `review record` would leave it, plus extra top-level keys."""
     from agent_factory import paths
     from agent_factory.util import write_json
-    entry = {"pr": {"repo": repo, "number": number, "head_sha": head},
+    entry = {"pr": {"repo": repo, "number": number, "head_sha": head, "base": extra.pop("base", "main")},
              "risk": {"tier": tier, "floor": extra.pop("floor", "low"), "confidence": extra.pop("confidence", "high"),
                       "categories": [{"id": c} for c in extra.pop("cats", [])],
                       **({"experimental": extra.pop("experimental")} if "experimental" in extra else {})},

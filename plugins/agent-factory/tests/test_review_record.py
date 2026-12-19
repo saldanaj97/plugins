@@ -70,7 +70,10 @@ class FakeGH:
                 return self.diff
             return json.dumps({"title": "Fix typo", "state": "open", "base": {"ref": "main"},
                                "head": {"sha": self.head}, "user": {"login": "me"}})
+        if path == "repos/o/r/git/ref/heads/main":
+            return json.dumps({"ref": "refs/heads/main", "object": {"type": "commit", "sha": "c" * 40}})
         if path.startswith("repos/o/r/contents/"):
+            assert path.endswith("?ref=" + "c" * 40)
             if self.policy is None:
                 raise AFError("gh api failed: HTTP 404: Not Found")
             return self.policy

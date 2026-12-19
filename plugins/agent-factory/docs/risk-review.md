@@ -126,7 +126,7 @@ Claude Approvals: verified that it needs a Team or Enterprise Claude plan and th
 | 2026-12-10 | phase 5 | v5 is global for all repositories, as decided: its rule 1 (tagged code within the caps) applies to local `review record` too, where rule 2 still needs CI green or passing classifier checks. Only the no-CI path is CI-only | Decision 10 says "global for all repos" | Local factory PRs with green CI can now be low as tagged code |
 | 2026-12-10 | phase 5 | Post-merge runs on `push` to the default branch, not `pull_request` closed: a push run always uses the default branch's copy of the workflow, and the PAT merge triggers it | One trusted trigger for every merge, by CI or a person | A direct push to the default branch that isn't a PR's merge commit is ignored (no PR found for it) |
 | 2026-12-10 | phase 5, accepted risk | Prompt injection in a PR can make the review report no findings and a low tier. The floor, the size caps, the add-only tests rule, the audit sample and the tripwire are the backstops; no model output lowers a floor | Every model review has this exposure | A crafted small PR in no protected category could merge at low |
-| 2026-12-18 | phase 5 | Both gates require successful PR workflows for paths covered by the current base policy. The merge guard verifies those workflows again on the ticketed head and base | A passing scanner or a run for another base or PR can mask missing validation. A rerun can change the evidence after ticket issue | Ambiguous runs need a new commit. Missing evidence or a ticket recheck that exceeds seven seconds blocks the merge |
+| 2026-12-18 | phase 5 | Both gates require a review for the current base branch and compare the resolved base and head commits for required workflows. Local tickets record both commits and the guard rechecks the workflows | PR file listings can move between reads. A review from a previous base or an unrelated scanner can mask missing validation | A comparison returning 300 files needs human review. When the current policy lists requirements, a new base tip needs a fresh ticket |
 
 ## 4. Risk policy
 
@@ -146,6 +146,8 @@ The full diff is always one link away.
 `auth`, `security-privacy`, `secrets`, `data-integrity` (migrations, schema, deletion), `payments`, `prod-infra` (deploy workflows, IaC, CI), `breaking-interface`, `agent-governance` (agent permissions, hooks, settings, agent instructions), `review-policy` (this policy, CODEOWNERS, quiz and review hooks). Each is high; destructive data operations (`DROP`, `TRUNCATE`, unbounded `DELETE`) are critical. Patterns are in `policy/review-policy.default.json`.
 
 A category matches on changed paths (glob) or on added lines (regex). Path matches are the primary signal; content patterns catch protected code outside the expected folders. A category's `not_in_tests` list (global policy only) names path globs and `pattern#N` entries that don't fire on test files, as the global `low_eligible_add_only` globs define them. Critical patterns always fire.
+
+A control character (Unicode category Cc) in any changed filename, including the old name of a rename or copy, triggers the built-in `control_character_path` category. The floor is at least high and neither low-risk eligibility rule applies. The local gate recomputes the floor from the live PR diff and base policy and refuses any stored tier below it.
 
 ### Repository overrides
 
@@ -168,20 +170,24 @@ Add `required_checks` to the repository's `.agents/review-policy.json`. For exam
 }
 ```
 
-Both `agent-factory review gate` and the CI gate read the policy at the current tip of the PR's base branch. A PR cannot exempt itself by editing its own copy. The global policy cannot set `required_checks`. Only HTTP 404 means the policy file is absent. An empty file, duplicate `required_checks` key, `null` list or malformed entry blocks merging.
+Both `agent-factory review gate` and the CI gate resolve the PR's base branch once and read the policy at that commit. Failure to resolve the branch blocks merging. Only a 404 reading the file at that commit means the policy is absent. The global policy cannot set `required_checks`. An empty file, duplicate `required_checks` key, `null`, any other non-list value or a malformed entry blocks merging.
 
-Each entry must contain exactly one `check` and one `paths` key. Use `workflow:.github/workflows/<file>.yml` or the same form ending in `.yaml`. Give a non-empty list of non-blank repository-relative globs without `.` or `..` segments. Globs match the whole path or basename, including newlines. The gates check both names of a rename. Every matching entry must pass.
+The stored classification and CI review artifact must name the current base branch. A missing or different name requires a new classification locally and a new commit for hosted review. CI also refuses to push a fix from that artifact.
 
-1. Both gates read the PR and its base-change events before and after listing changed files. They block even on an uncovered path if the comparison moves, a file status is invalid, or the paginated file count disagrees with the PR.
+Each entry must contain exactly one `check` and one `paths` key. Use `workflow:.github/workflows/<file>.yml` or the same form ending in `.yaml`. Give a non-empty list of non-blank repository-relative globs without `.` or `..` segments. Required checks match the original path and also try replacing newlines with underscores. Every matching entry must pass.
+
+1. When the policy lists requirements, both gates compare the resolved base SHA with the head SHA under review. They check both names of a rename or copy. GitHub supplies at most 300 files on the first comparison page, so 300 or more results block merging. Risk classification still uses the PR diff.
 2. For each required workflow, the gates select the newest `pull_request` run by ID for the head SHA, head branch, repository and exact workflow path. Only an `@refs/...` suffix may follow the path.
 3. The run must have been created on or after PR creation and strictly after the last base change, including automatic retargets and base force pushes. No other PR from that branch may have been open at run creation, even if it has since closed. The gates check PR history because the run's PR list can change. They never fall back to an older success. After a retarget or ambiguous run, resolve any overlap and push a new commit. Rerunning preserves the original creation time.
 4. The workflow must finish successfully and its suite must contain at least one job. Every job's latest attempt must finish successfully on that head and suite. A passing rerun clears an earlier failure of the same job. Distinct jobs with the same name still count separately.
 
 Missing, skipped, neutral, cancelled, unfinished or failed runs block merging. The gates report the required workflow, a matching file and the reason. Unreadable, malformed or incomplete evidence also blocks merging.
 
-**Local tickets.** Starting the gate revokes the PR's previous ticket. A successful gate issues a 15-minute ticket for the head and base. At merge time the guard checks those values against the live PR, reads the current base policy and verifies required workflows again. This recheck has one seven-second budget and does not repeat the risk classification, thread or general CI checks. If the ticket lacks a base or the recheck fails, run the gate again.
+**Local tickets.** Starting the gate revokes the previous ticket. A successful gate issues a 15-minute ticket for the head SHA, base branch and base SHA. At merge time the guard verifies the live head and base name and reads the policy at the current base tip. If the policy lists any requirements, the tip must still match the ticket and all applicable workflows must pass again. Otherwise a new tip alone does not invalidate the ticket. The guard checks for revocation or replacement before accepting. The recheck has one seven-second budget.
 
-Omitting the key or setting it to `[]` adds no requirement. A docs-only PR outside the listed paths follows the existing no-CI rules. Passing a requirement never makes CI green, changes the tier or waives other merge conditions. The section 9 `ci_checks` list still controls which checks count as validation.
+**Known limits.** Ticket use does not recheck general CI, review threads or the tier. GitHub enforces the head SHA at merge time but does not pin the base. A retarget or policy change after the last read can still affect the merge.
+
+Omitting the key or explicitly setting `"required_checks": []` is valid and adds no requirement. A docs-only PR outside the listed paths follows the existing no-CI rules. Passing a requirement never makes CI green, changes the tier or waives other merge conditions. The section 9 `ci_checks` list still controls which checks count as validation.
 
 **Rollout.** Older pinned CI versions reject the new key. Bump the caller workflows' `uses` and `plugins_ref` pins together with the policy change, and update installed local plugins too.
 

@@ -244,7 +244,7 @@ def glob_regex(pattern):
         else:
             out.append(re.escape(c))
             i += 1
-    rx = re.compile("^" + "".join(out) + r"\Z", re.IGNORECASE | re.DOTALL)
+    rx = re.compile("^" + "".join(out) + "$", re.IGNORECASE)
     _GLOB_CACHE[pattern] = rx
     return rx
 
@@ -280,13 +280,54 @@ def _git_header_paths(line):
     return None, None
 
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_QUOTED_PATH = re.compile(r'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*"')
+
+
+def _inspect_path(cur, token, prefix=""):
+    """Keep evidence separately: later rename headers overwrite the stored, possibly decoded path."""
+    try:
+        if token.startswith('"') and not _QUOTED_PATH.fullmatch(token):
+            raise ValueError("invalid Git quoting")
+        path = _unquote(token)
+    except ValueError:
+        cur["control_path"] = token  # an undecodable path cannot be certified clean
+        return token
+    if _CONTROL.search(path):
+        cur["control_path"] = path[len(prefix):] if path.startswith(prefix) else path
+    return path
+
+
+def _diff_lines(text):
+    # With core.quotePath=false Git can emit U+0085 literally. splitlines() would eat it.
+    if "\x85" not in text:
+        yield from text.splitlines()
+        return
+    for line in text.split("\n"):
+        if "\x85" in line and line.startswith(("diff --git ", "+++ ", "--- ", "rename ", "copy ")):
+            yield line.rstrip("\r")
+        else:
+            yield from line.splitlines()
+
+
 def parse_diff(text):
     """Unified diff (git format) -> list of {path, old_path, added: [(line_no, text)], removed: int, binary}."""
     files, cur, in_hunk, new_line = [], None, False, 0
-    for raw in (text or "").splitlines():
+    for raw in _diff_lines(text or ""):
         if raw.startswith("diff --git "):
-            a, b = _git_header_paths(raw)
-            cur = {"path": b or a or "", "old_path": a, "added": [], "removed": 0, "binary": False}
+            cur = {"added": [], "removed": 0, "binary": False}
+            # Either side may be quoted independently, even when the legacy parser returns no paths.
+            rest = raw[len("diff --git "):]
+            if _CONTROL.search(rest):
+                cur["control_path"] = rest
+            for token in re.findall(r'"(?:[^"\\]|\\.)*(?:"|$)', rest):
+                _inspect_path(cur, token, token[1:3])
+            try:
+                a, b = _git_header_paths(raw)
+            except UnicodeError:
+                cur["control_path"] = rest
+                a = b = None
+            cur.update(path=b or a or "", old_path=a)
             files.append(cur)
             in_hunk = False
             continue
@@ -296,14 +337,17 @@ def parse_diff(text):
             if raw.startswith("+++ "):
                 p = raw[4:].strip()
                 if p != "/dev/null":
-                    cur["path"] = _unquote(p)[2:] if _unquote(p).startswith("b/") else _unquote(p)
+                    q = _inspect_path(cur, p, "b/")
+                    cur["path"] = q[2:] if q.startswith("b/") else q
                 continue
             if raw.startswith("--- "):
                 p = raw[4:].strip()
                 if p != "/dev/null":
-                    q = _unquote(p)
+                    q = _inspect_path(cur, p, "a/")
                     cur["old_path"] = q[2:] if q.startswith("a/") else q
                 continue
+            if raw.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                _inspect_path(cur, raw.split(" ", 2)[2])
             if raw.startswith("rename from "):
                 cur["old_path"] = raw[len("rename from "):]
                 continue
@@ -392,6 +436,16 @@ def floor_files(files, policy, max_evidence=MAX_EVIDENCE):
     """The floor for files already parsed (parse_diff or planned_files)."""
     cats_out = []
     result = "low"
+    controls = []
+    for f in files:
+        suspect = f.get("control_path") or next((p for p in (f["path"], f.get("old_path"))
+                                                if p and _CONTROL.search(p)), None)
+        if suspect:
+            controls.append({"file": repr(suspect), "match": "path", "pattern": "control character"})
+    if controls:
+        result = "high"
+        cats_out.append({"id": "control_character_path", "label": "Control character in file path",
+                         "floor": "high", "evidence": controls[:max_evidence], "evidence_count": len(controls)})
     test_globs = policy.get("test_paths", [])
     for cid, c in policy["categories"].items():
         evidence = []
@@ -442,7 +496,7 @@ def floor_files(files, policy, max_evidence=MAX_EVIDENCE):
         return not f["binary"]
 
     changed = additions + deletions
-    low_eligible = bool(files) and not never and all(eligible(f) for f in files)
+    low_eligible = bool(files) and not controls and not never and all(eligible(f) for f in files)
     low_code_eligible = bool(lim) and bool(files) and not never and result == "low" \
         and all(eligible(f) or code_ok(f) for f in files) \
         and changed <= lim["max_lines"] and len(files) <= lim["max_files"]

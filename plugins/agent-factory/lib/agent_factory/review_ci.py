@@ -760,7 +760,9 @@ def load_review(folder, repo, number, head) -> dict:
             or str(doc.get("head_sha") or "").lower() != head:
         raise AFError("the review artifact is for another pull request or head")
     pr = {"repo": repo, "number": number, "head_sha": head}
-    packet = _pin_packet(doc.get("packet") if isinstance(doc.get("packet"), dict) else {}, pr)
+    raw_packet = doc.get("packet") if isinstance(doc.get("packet"), dict) else {}
+    reviewed_base = raw_packet["pr"].get("base") if isinstance(raw_packet.get("pr"), dict) else None
+    packet = _pin_packet(raw_packet, pr)
     rpk.validate(packet)
     fix = doc.get("fix") if isinstance(doc.get("fix"), dict) else {}
     cov = doc.get("coverage") if isinstance(doc.get("coverage"), dict) else {}
@@ -771,7 +773,7 @@ def load_review(folder, repo, number, head) -> dict:
             patch = "\0too-large"
         else:
             patch = pf.read_text(encoding="utf-8", errors="replace")
-    return {"packet": packet, "findings": normalize_findings(doc.get("findings")),
+    return {"packet": packet, "base": reviewed_base, "findings": normalize_findings(doc.get("findings")),
             "fix": {"attempted": fix.get("attempted") is True, "summary": rpk.clean(fix.get("summary"), 300)},
             "coverage": {"complete": cov.get("complete") is True,
                          "skipped": [rpk.clean(x, 200) for x in (cov.get("skipped") or [])[:20]
@@ -901,6 +903,9 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
     diff, pol_text, where, info = review.pr_source(out["url"], gh=gh)
     if (info["head_sha"] or "").lower() != head or info["base"] != pr["base"]["ref"]:
         raise AFError("the PR head or base changed while reading the review policy")
+    base = info["base"]
+    if rev["base"] != base:
+        out["reasons"].append(f"reviewed against base {rev['base'] or '?'}, not {base}: push a new commit")
     policy = _policy(pol_text, where)
     _cid, _body, blob = read_sticky(gh, repo, number)
 
@@ -920,6 +925,7 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
             problems.append(fix_note or "fixing is turned off for this run")
         if mode == "off":
             problems.append("AF_AUTO_MERGE is off, so CI pushes no fix")
+        problems += out["reasons"]
         if not problems:
             (work / "fix.patch").write_text(patch, encoding="utf-8")
             out.update(action="fix", patch=str(work / "fix.patch"), fix_summary=rev["fix"]["summary"] or "CI review fix")
@@ -971,13 +977,12 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
 
     # The gate.
     reasons = out["reasons"]
-    reasons += review_checks.block_reasons(gh, repo, number, pr, head, policy["required_checks"])
+    reasons += review_checks.block_reasons(gh, repo, number, pr, info["base_sha"], head, policy["required_checks"])
     allowed = {"off": (), "dry-run": ("low",), "low": ("low",), "medium": ("low", "medium")}[mode]
     if not allowed:
         reasons.append("AF_AUTO_MERGE is off")
     elif tier not in allowed:
         reasons.append(f"risk `{tier}`: CI merges only {' and '.join(allowed)} (AF_AUTO_MERGE={mode})")
-    base = ((pr.get("base") or {}).get("ref") or "")
     default = ((pr.get("base") or {}).get("repo") or {}).get("default_branch")
     if not default or base != default:
         reasons.append(f"the base is `{base or '?'}`, not the default branch `{default or '?'}`")

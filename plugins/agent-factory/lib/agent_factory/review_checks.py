@@ -52,46 +52,41 @@ def _counted(gh, endpoint, key):
     return rows
 
 
-def _comparison(pr):
-    return (_string(pr["head"], "sha").lower(), _string(pr["head"], "ref"),
-            _string(pr["base"], "ref"), _number(pr, "changed_files"), _time(pr, "created_at"))
-
-
-def _paths(gh, repo, number, pr, head):
-    # GitHub addresses files by PR number. A retarget and back can preserve both refs and the count.
-    endpoint = f"repos/{repo}/pulls/{number}"
-    expected = _comparison(pr)
-
-    def snapshot():
-        current = json.loads(gh([endpoint]))
-        if _comparison(current) != expected or expected[0] != head:
-            raise AFError("the PR changed while reading its files")
-        events = _pages(gh, f"repos/{repo}/issues/{number}/events")
-        changes = {}
-        for event in events:
-            if _string(event, "event") in BASE_CHANGES:
-                event_id = _number(event, "id", 1)
-                if event_id in changes:
-                    raise AFError("duplicate base-change event")
-                changes[event_id] = _time(event, "created_at")
-        return changes
-
-    before = snapshot()
-    files = _pages(gh, f"{endpoint}/files")
-    if snapshot() != before:
-        raise AFError("the PR base changed while reading its files")
+def _paths(gh, repo, base_sha, head):
+    # The first compare page contains the file list, capped at 300 even with pagination.
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", head):
+        raise AFError("invalid head commit")
+    diff = json.loads(gh([f"repos/{repo}/compare/{base_sha}...{head}?per_page=1&page=1"]))
+    if _string(diff["base_commit"], "sha").lower() != base_sha.lower():
+        raise AFError("comparison returned the wrong base commit")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", _string(diff["merge_base_commit"], "sha")):
+        raise AFError("invalid merge base commit")
+    files = diff.get("files")
+    if not isinstance(files, list):
+        raise AFError("missing or invalid comparison file list")
+    if len(files) >= 300:
+        raise AFError("too many changed files to verify")
     names = [_string(row, "filename") for row in files]
-    count = pr["changed_files"]
-    distinct = len(set(names))
-    if len(files) != count or distinct != count:
-        raise AFError(f"expected {count} changed files, read {len(files)} ({distinct} distinct)")
+    if len(set(names)) != len(files):
+        raise AFError("duplicate filename in comparison")
     for row in files:
         status = _string(row, "status")
         if status not in FILE_STATES:
-            raise AFError("invalid PR file status")
-        if status == "renamed" or "previous_filename" in row:
+            raise AFError("invalid file status in comparison")
+        if status in ("renamed", "copied") or "previous_filename" in row:
             names.append(_string(row, "previous_filename"))
-    return names, max(before.values(), default=None)
+    return names
+
+
+def _last_base_change(gh, repo, number):
+    changes = {}
+    for event in _pages(gh, f"repos/{repo}/issues/{number}/events"):
+        if _string(event, "event") in BASE_CHANGES:
+            event_id = _number(event, "id", 1)
+            if event_id in changes:
+                raise AFError("duplicate base-change event")
+            changes[event_id] = _time(event, "created_at")
+    return max(changes.values(), default=None)
 
 
 def _other_pr_windows(gh, repo, number, branch):
@@ -157,18 +152,23 @@ def _state(gh, repo, pr, head, path, runs, last_change, others):
     return "success"
 
 
-def block_reasons(gh, repo, number, pr, head, requirements):
+def _matches(path, pattern):
+    # Keep newline handling local: it may add a requirement, never widen low eligibility.
+    return path_matches(path, pattern) or ("\n" in path and path_matches(path.replace("\n", "_"), pattern))
+
+
+def block_reasons(gh, repo, number, pr, base_sha, head, requirements):
     """A success can only remove its own veto. CI state and the risk tier are decided separately."""
     if not requirements:
         return []
     try:
-        paths, last_change = _paths(gh, repo, number, pr, head)
+        paths = _paths(gh, repo, base_sha, head)
     except READ_ERRORS as e:
         return [f"could not establish changed files for required checks: {e}"]
 
     matched = {}
     for entry in requirements:
-        path = next((p for p in paths if any(path_matches(p, g) for g in entry["paths"])), None)
+        path = next((p for p in paths if any(_matches(p, g) for g in entry["paths"])), None)
         if path is not None:
             matched.setdefault(entry["check"], path)
     if not matched:
@@ -177,8 +177,9 @@ def block_reasons(gh, repo, number, pr, head, requirements):
     try:
         if _string(pr["head"]["repo"], "full_name").lower() != repo.lower():
             raise AFError("cannot verify workflows for a fork")
+        last_change = _last_base_change(gh, repo, number)
         runs = _counted(gh, f"repos/{repo}/actions/runs?head_sha={head}&event=pull_request", "workflow_runs")
-        others = _other_pr_windows(gh, repo, number, pr["head"]["ref"])
+        others = _other_pr_windows(gh, repo, number, _string(pr["head"], "ref"))
     except READ_ERRORS as e:
         return [f"required check {check} for {path!r}: could not verify ({e})" for check, path in matched.items()]
 

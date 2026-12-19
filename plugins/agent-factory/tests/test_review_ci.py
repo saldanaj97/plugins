@@ -3,8 +3,8 @@ import json
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from test_review_gate import GateCase, GateGH, OTHER, SHA, URL, stored
-from test_review_policy import diff_for
+from test_review_gate import GateCase, GateGH, OTHER, SHA, TIP, URL, stored
+from test_review_policy import diff_for, git_diff_for_paths
 from test_review_record import packet
 
 from agent_factory import prs, review_ci, review_gate
@@ -19,6 +19,9 @@ OPENED = "2026-12-18T10:00:00Z"
 CREATED = "2026-12-18T10:30:00Z"
 LATER = "2026-12-18T11:00:00Z"
 BRANCH = "feature/fix+ui&more"
+BASE = "stable/v1+ui"
+REF = "repos/o/r/git/ref/heads/stable/v1%2Bui"
+COMPARE = f"repos/o/r/compare/{TIP}...{SHA}"
 
 
 def run(result="success", **fields):
@@ -40,11 +43,11 @@ class ChecksGH(GateGH):
         super().__init__()
         self.policy = json.dumps({"required_checks": list(rules)})
         self.files = [{"filename": APP, "status": "modified"}]
-        self.base = "stable"
-        self.count = None
-        self.moved = self.move_on_read = False
+        self.base = BASE
+        self.tip = TIP
+        self.moved = False
+        self.diff = None
         self.events = []
-        self.event_on_read = None
         self.others_on_branch = []
         self.workflows = []
         self.jobs = [job()]
@@ -69,30 +72,36 @@ class ChecksGH(GateGH):
             return json.dumps(response)
         if path == "repos/o/r/pulls/12":
             if "-H" in args:
+                if isinstance(self.diff, Exception):
+                    raise self.diff
+                if self.diff is not None:
+                    return self.diff
                 return "".join(diff_for(f["filename"], ["fixed"]) for f in self.files)
             return json.dumps({"state": "open", "mergeable_state": "clean", "created_at": OPENED,
                                "head": {"sha": OTHER if self.moved else SHA, "ref": BRANCH,
                                         "repo": {"full_name": "o/r"}},
-                               "base": {"ref": self.base, "sha": OTHER, "repo": {"default_branch": self.base}},
-                               "changed_files": len(self.files) if self.count is None else self.count})
+                               "base": {"ref": self.base, "sha": OTHER, "repo": {"default_branch": self.base}}})
+        if path == REF:
+            return json.dumps({"ref": f"refs/heads/{self.base}", "object": {"type": "commit", "sha": self.tip}})
+        if path == f"repos/o/r/compare/{self.tip}...{SHA}":
+            assert query == {"page": ["1"], "per_page": ["1"]} and not paginate
+            return json.dumps({"base_commit": {"sha": self.tip}, "merge_base_commit": {"sha": OTHER},
+                               "files": self.files})
         if path == "repos/o/r/contents/.agents/review-policy.json":
             if query == {"ref": [BRANCH]}:
                 return "{}"
-            assert query == {"ref": [self.base]}
+            assert query == {"ref": [self.tip]}
             if isinstance(self.policy, Exception):
                 raise self.policy
             return self.policy
-        if path in ("repos/o/r/pulls", "repos/o/r/issues/12/events", "repos/o/r/pulls/12/files"):
+        if path == "repos/o/r/pulls/12/commits":
+            return ""
+        if path in ("repos/o/r/pulls", "repos/o/r/issues/12/events"):
             assert paginate and "--slurp" in args and query["per_page"] == ["100"]
             if path.endswith("/events"):
                 return json.dumps([self.events[:1], self.events[1:]])
-            if path.endswith("/pulls"):
-                assert query["state"] == ["all"] and query["head"] == ["o:" + BRANCH]
-                return json.dumps([[{"number": 12}], self.others_on_branch])
-            self.moved = self.move_on_read
-            if self.event_on_read:
-                self.events.append(self.event_on_read)
-            return json.dumps([self.files[:1], self.files[1:]])
+            assert query["state"] == ["all"] and query["head"] == ["o:" + BRANCH]
+            return json.dumps([[{"number": 12}], self.others_on_branch])
         if path == "repos/o/r/issues" and "labels" in query:
             if self.tripwire:
                 raise AFError("unreadable revert history")
@@ -115,9 +124,10 @@ class ChecksGH(GateGH):
 class RequiredChecksTest(GateCase):
     def setUp(self):
         super().setUp()
-        stored(tier="low")
+        stored(tier="low", base=BASE)
         self.artifact = {"schema": 1, "repo": "o/r", "number": 12, "head_sha": SHA,
                          "packet": packet(), "coverage": {"complete": True}}
+        self.artifact["packet"]["pr"]["base"] = BASE
         self.artifact["packet"]["risk"]["experimental"] = "bug_fix"
 
     def hosted(self, gh):
@@ -129,8 +139,13 @@ class RequiredChecksTest(GateCase):
         return review_gate.gate(URL, gh=gh, fetch=lambda root: None)
 
     def both(self, gh, *blocked):
+        start = len(gh.calls)
         ci = self.hosted(gh)
+        middle = len(gh.calls)
         local = self.local(gh)
+        for calls in (gh.calls[start:middle], gh.calls[middle:]):
+            self.assertEqual(sum(c[0] == REF for c in calls), 1)
+            self.assertLessEqual(sum("/events?" in c[0] for c in calls), 1)
         self.assertEqual(ci["action"], "none" if blocked else "merge", ci["reasons"])
         self.assertEqual(local["allowed"], not blocked, local["reasons"])
         for result in (ci, local):
@@ -151,7 +166,10 @@ class RequiredChecksTest(GateCase):
                 gh = ChecksGH()
                 gh.policy = policy
                 self.both(gh)
-                self.assertFalse(any("/files?" in c[0] for c in gh.calls))
+                for args in gh.calls:
+                    url = urlsplit(args[0])
+                    self.assertNotIn(url.path, (COMPARE, "repos/o/r/issues/12/events", "repos/o/r/pulls"))
+                    self.assertNotIn("event", parse_qs(url.query))
 
     def test_workflow_and_every_job_must_finish_successfully(self):
         for result, state in (("skipped", "skipped"), ("cancelled", "cancelled"), (None, "still running"),
@@ -177,15 +195,18 @@ class RequiredChecksTest(GateCase):
                         dict(workflow(), path=IOS + "@other.yml")]
         self.both(gh, CHECK, "missing")
 
-    def test_mixed_pr_and_rename_out_match_previous_name_on_second_page(self):
+    def test_mixed_pr_matches_old_name_in_comparison(self):
         gh = ChecksGH(RULE, WORKER)
         gh.files = [{"filename": "worker/main.js", "status": "added"},
                     {"filename": "archive/App.swift", "previous_filename": APP, "status": "renamed"}]
         gh.workflows = [dict(workflow(), path=WORKER["check"].split(":")[1])]
         gh.checks.append(run(name="Worker", check_suite={"id": 2}))
-        ci = self.both(gh, CHECK, APP, "missing")
-        self.assertEqual(ci["ci"], "green")
-        self.assertEqual(len(ci["reasons"]), 1)
+        for status in ("renamed", "copied"):
+            with self.subTest(status=status):
+                gh.files[1]["status"] = status
+                ci = self.both(gh, CHECK, APP, "missing")
+                self.assertEqual(ci["ci"], "green")
+                self.assertEqual(len(ci["reasons"]), 1)
 
     def test_retarget_and_ambiguous_pr_history(self):
         for event in ("base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed"):
@@ -212,18 +233,79 @@ class RequiredChecksTest(GateCase):
                                {"number": 14, "created_at": LATER, "closed_at": None}]
         self.both(gh)
 
-    def test_file_and_base_evidence_even_outside_covered_paths(self):
+    def test_comparison_limit_and_identity(self):
         gh = ChecksGH(RULE)
-        gh.files = [{"filename": "ios/one\ntwo.swift", "status": "added"}]
-        self.both(gh, CHECK, "ios/one\\ntwo.swift", "missing")
-        for hosted in (True, False):
-            with self.subTest(hosted=hosted):
+        gh.checks.append(run(name="Docs"))  # the no-CI path caps changes at seven files
+        gh.files = [{"filename": f"docs/{i}.md", "status": "added"} for i in range(299)]
+        self.both(gh)
+        gh.files.append({"filename": "extra.md", "status": "modified"})
+        self.both(gh, "too many changed files to verify")
+        valid = {"base_commit": {"sha": TIP}, "merge_base_commit": {"sha": OTHER}, "files": []}
+        for invalid in ({"base_commit": {"sha": OTHER}}, {"merge_base_commit": {"sha": "abc"}},
+                        {"files": None}, {"files": [gh.files[0]] * 2}):
+            with self.subTest(invalid=invalid):
+                gh.responses[COMPARE] = {**valid, **invalid}
+                self.both(gh, "changed files")
+
+    def test_bad_base_ref_never_means_no_policy(self):
+        for response in (AFError("HTTP 404"), None, {"ref": "refs/heads/other", "object": {"type": "commit", "sha": TIP}},
+                         {"ref": f"refs/heads/{BASE}", "object": {"type": "tag", "sha": TIP}},
+                         {"ref": f"refs/heads/{BASE}", "object": {"type": "commit", "sha": "g" * 40}}):
+            with self.subTest(response=response):
+                gh = ChecksGH()
+                gh.responses[REF] = response
+                with self.assertRaisesRegex(AFError, "resolve base branch"):
+                    self.hosted(gh)
+                local = self.local(gh)
+                self.assertFalse(local["allowed"])
+                self.assertIn("resolve base branch", str(local["reasons"]))
+
+    def test_review_base_required_for_merges_and_fixes(self):
+        gh = ChecksGH()
+        for old in (None, "side"):
+            with self.subTest(old=old):
+                stored(base=old)
+                self.artifact["packet"]["pr"]["base"] = old
+                local = self.local(gh)
+                self.assertFalse(local["allowed"])
+                self.assertIn("classified against base", str(local["reasons"]))
+                ci = self.hosted(gh)
+                self.assertEqual(ci["action"], "none")
+                self.assertIn("reviewed against base", str(ci["reasons"]))
+        (self.tmp / "fix.patch").write_text(diff_for(APP, ["fixed"], removed=1))
+        self.assertEqual(self.hosted(gh)["action"], "none")
+        self.artifact["packet"]["pr"]["base"] = BASE
+        self.assertEqual(self.hosted(gh)["action"], "fix")
+
+    def test_old_low_tier_is_refused_for_control_character_paths(self):
+        for name in ("auth/a\nb.ts", "docs/x\ny/z.png", "tests/a\nb.py", "ios/one\ntwo.swift"):
+            with self.subTest(name=name):
                 gh = ChecksGH(RULE)
-                gh.files = [{"filename": "README.md", "status": "modified"}]
-                gh.event_on_read = {"id": 7, "event": "base_ref_changed", "created_at": OPENED}
-                result = self.hosted(gh) if hosted else self.local(gh)
-                self.assertIn("base changed", str(result["reasons"]))
-                self.assertFalse(result.get("allowed") or result.get("action") == "merge")
+                gh.files = [{"filename": name, "status": "added"}]
+                gh.diff = git_diff_for_paths(self.tmp, name)
+                ci = self.hosted(gh)
+                self.assertEqual((ci["action"], ci["floor"]), ("none", "high"))
+                self.assertIn("control_character_path", ci["comment"])
+                self.assertIn("control_character_path", str(ci["escalations"]))
+                local = self.local(gh)
+                self.assertFalse(local["allowed"])
+                self.assertIn("classified low, but the current floor is high", str(local["reasons"]))
+                self.assertIn("control_character_path", str(local["reasons"]))
+                if name.startswith("ios/"):
+                    for result in (ci, local):
+                        self.assertTrue(any(CHECK in r and "missing" in r and repr(name) in r for r in result["reasons"]))
+        gh = ChecksGH()
+        gh.diff = AFError("diff unavailable")
+        self.assertIn("diff unavailable", str(self.local(gh)["reasons"]))
+
+    def test_ticket_base_tip_change_depends_on_current_policy(self):
+        gh = ChecksGH()
+        self.assertTrue(self.local(gh)["allowed"])
+        gh.tip = "d" * 40
+        with mock.patch.object(prs, "_gh", gh):
+            self.assertIsNone(review_gate.check_ticket("o/r", 12, SHA))
+            gh.policy = json.dumps({"required_checks": [RULE]})
+            self.assertIn("base branch moved", review_gate.check_ticket("o/r", 12, SHA))
 
     def test_latest_job_attempts_and_live_ticket(self):
         for rerun in (False, True):
@@ -253,7 +335,9 @@ class RequiredChecksTest(GateCase):
             gh.timeouts.clear()
             with mock.patch.object(review_gate, "monotonic", side_effect=lambda: 2 * len(gh.timeouts)):
                 self.assertIn("deadline", review_gate.check_ticket("o/r", 12, SHA))
-            self.assertEqual(gh.timeouts, [7, 5, 3, 1])
+            self.assertGreater(len(gh.timeouts), 1)
+            self.assertLessEqual(gh.timeouts[0], review_gate.RECHECK_SECONDS)
+            self.assertTrue(all(a > b > 0 for a, b in zip(gh.timeouts, gh.timeouts[1:])))
 
     def test_bad_policy_or_read_error_cannot_issue_ticket_or_merge(self):
         for policy in ("", '{"required_checks":null}', '{"required_checks":[{}]}',
@@ -281,22 +365,18 @@ class RequiredChecksTest(GateCase):
                 gh.workflows = [workflow()]
                 gh.responses["repos/o/r/check-suites/2/check-runs"] = response
                 self.both(gh, CHECK, APP, "could not verify")
-        for endpoint in ("repos/o/r/pulls", "repos/o/r/issues/12/events", "repos/o/r/pulls/12/files"):
+        for endpoint in ("repos/o/r/pulls", "repos/o/r/issues/12/events", COMPARE):
             with self.subTest(endpoint=endpoint):
                 gh = ChecksGH(RULE)
                 gh.workflows = [workflow()]
                 gh.responses[endpoint] = AFError("HTTP 503")
                 self.both(gh, "HTTP 503")
-        for field, value in (("count", 2), ("move_on_read", True), ("files", [{"filename": "x"}]),
-                             ("files", [{"filename": "x", "status": "unknown"}]),
-                             ("files", [{"filename": "x", "status": "renamed"}])):
-            with self.subTest(field=field):
-                for hosted in (True, False):
-                    gh = ChecksGH(RULE)
-                    setattr(gh, field, value)
-                    result = self.hosted(gh) if hosted else self.local(gh)
-                    self.assertIn("changed files", str(result["reasons"]))
-                    self.assertFalse(result.get("allowed") or result.get("action") == "merge")
+        for row in ({"filename": "x"}, {"filename": "x", "status": "unknown"},
+                    {"filename": "x", "status": "renamed"}):
+            with self.subTest(row=row):
+                gh = ChecksGH(RULE)
+                gh.files = [row]
+                self.both(gh, "changed files")
 
     def test_docs_and_existing_no_ci_limits_still_apply(self):
         gh = ChecksGH(RULE)

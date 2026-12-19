@@ -1,5 +1,7 @@
 import json
 import subprocess
+import tempfile
+from pathlib import Path
 
 from helpers import FactoryTestCase
 
@@ -19,6 +21,30 @@ def diff_for(path, added=(), removed=0, new=False):
     return "\n".join(lines) + "\n"
 
 
+def git_diff_for_paths(tmp, name, new_name=None, copy=False, quote=True):
+    """Use Git's own path quoting, including the tab after a filename containing spaces."""
+    root = Path(tempfile.mkdtemp(dir=tmp))
+
+    def git(*args):
+        return subprocess.run(["git", "-c", f"core.quotePath={str(quote).lower()}", "-c", "diff.mnemonicPrefix=false",
+                               "-c", "diff.noPrefix=false", *args], cwd=root, capture_output=True, text=True, check=True).stdout
+
+    git("init", "-q")
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text("hello\n")
+    git("add", "--", name)
+    if new_name is None:
+        return git("diff", "--cached")
+    tree = git("write-tree").strip()
+    (root / new_name).parent.mkdir(parents=True, exist_ok=True)
+    if copy:
+        (root / new_name).write_bytes((root / name).read_bytes())
+        git("add", "--", new_name)
+    else:
+        git("mv", "--", name, new_name)
+    return git("diff", "--cached", "-M", "--find-copies-harder", tree)
+
+
 def policy(repo=None):
     return rp.merge(rp.load_global(), repo)
 
@@ -29,21 +55,6 @@ class GlobTest(FactoryTestCase):
         self.assertTrue(rp.path_matches("a/b/c.md", "**/*.md"))
         self.assertTrue(rp.path_matches("supabase/migrations/001.sql", "**/migrations/**"))
         self.assertFalse(rp.path_matches("src/migrate.ts", "**/migrations/**"))
-
-    def test_newlines_do_not_hide_paths_or_create_a_false_low_extension(self):
-        self.assertTrue(rp.path_matches("ios/one\ntwo.swift", "ios/**"))
-        self.assertFalse(rp.path_matches("x.md\n", "*.md"))
-        merged, _ = policy()
-        for path, floor, eligible in (("ios/one\ntwo.swift", "low", False), ("x.md\n", "low", False),
-                                      ("one\ntwo/test.swift", "low", False), ("one\ntwo/readme.md", "low", True),
-                                      ("one\ntwo/auth/file.swift", "high", False),
-                                      ("one\ntwo/package.json", "low", False)):
-            with self.subTest(path=path):
-                row = {"path": path, "added": [], "removed": 0, "binary": False}
-                report = rp.floor_files([row], merged)
-                self.assertEqual((report["floor"], report["low_eligible"]), (floor, eligible))
-                if path.endswith("package.json"):
-                    self.assertFalse(report["low_code_eligible"])
 
     def test_pattern_without_slash_matches_file_name_anywhere(self):
         self.assertTrue(rp.path_matches("deep/dir/Dockerfile", "Dockerfile"))
@@ -58,6 +69,49 @@ class GlobTest(FactoryTestCase):
 
 
 class FloorTest(FactoryTestCase):
+    def test_git_path_controls_raise_only_and_preserve_ordinary_names(self):
+        merged, _ = policy()
+        for old, new, copy in (("auth/a\nb.ts", None, False), ("docs/x\ny/z.png", None, False),
+                               ("tests/a\nb.py", None, False), ("package.json\n", None, False),
+                               ("x\ty.md", "clean.md", False), ("ok.md", "a\u0085b.md", False),
+                               ("old\nname.ts", "new.ts", True)):
+            with self.subTest(old=old, new=new):
+                diff = git_diff_for_paths(self.tmp, old, new, copy)
+                if new:
+                    self.assertIn("copy from " if copy else "rename from ", diff)
+                report = rp.floor(diff, merged)
+                self.assertEqual(report["floor"], "high")
+                self.assertFalse(report["low_eligible"])
+                self.assertFalse(report["low_code_eligible"])
+                category = next(c for c in report["categories"] if c["id"] == "control_character_path")
+                self.assertIn(repr(new if old == "ok.md" else old), category["evidence"][0]["file"])
+                self.assertIn("control_character_path", review.format_floor(review.floor_report(diff)))
+        raw = git_diff_for_paths(self.tmp, "raw\u0085name.md", quote=False)
+        self.assertEqual(rp.floor(raw, merged)["floor"], "high")
+        for name in ("some file", "café", "测试", "😀", 'a"b', "a\\b"):
+            for new in (None, "clean.ts"):
+                with self.subTest(name=name, new=new):
+                    diff = git_diff_for_paths(self.tmp, f"src/{name}.ts", new)
+                    report = rp.floor(diff, merged)
+                    self.assertEqual((report["floor"], report["low_eligible"], report["low_code_eligible"]),
+                                     ("low", False, True))
+
+    def test_control_path_headers_planned_paths_and_critical_floor(self):
+        merged, _ = policy()
+        for header in (r'diff --git "a/x\nz" b/ok', r'diff --git a/ok "b/x\tz"',
+                       r'--- "a/x\nz"', r'+++ "b/x\nz"', r'rename from "x\tz"', r'rename to "x\rz"',
+                       r'copy from "x\177z"', r'copy to "x\302\205z"', r'copy to "x\377z"'):
+            with self.subTest(header=header):
+                diff = header if header.startswith("diff ") else "diff --git a/ok b/ok\n" + header
+                self.assertEqual(rp.floor(diff, merged)["floor"], "high")
+        for key in ("path", "old_path"):
+            row = rp.planned_files(["src/main.py"])[0]
+            row[key] = "src/\x00a.py"
+            self.assertEqual(rp.floor_files([row], merged)["floor"], "high")
+        diff = git_diff_for_paths(self.tmp, "x\ny.md").replace("+hello", "+DROP TABLE example")
+        self.assertEqual(rp.floor(diff, merged)["floor"], "critical")
+
+
     def test_docs_only_change_is_low(self):
         p, _ = policy()
         r = rp.floor(diff_for("docs/guide.md", ["Some words."]), p)

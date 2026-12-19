@@ -19,7 +19,7 @@ What the gate requires, in order (the first failures are all reported, so one ru
    tripwire fired since the user last set it: a revert of a low-tier merge, or an audit that found a
    high finding, in the same repository.
 3. The PR is open, not a draft, and GitHub calls it mergeable without conflicts or blocked rules.
-4. The stored classification is for the current head and is not stale.
+4. The stored classification covers this head and base ref and meets the current floor.
 5. Its tier is allowed: low, plus medium only when the project allows medium or the user accepted a
    relaxation for the medium tier (`review relax --scope medium`, an active lesson).
 6. No critical or high concern in the packet.
@@ -37,8 +37,8 @@ import re
 import subprocess
 from time import monotonic
 
-from . import paths
-from .util import AFError, locked, now_iso, parse_iso, read_json, write_json
+from . import paths, review_checks, review_policy
+from .util import AFError, atomic_write, locked, now_iso, parse_iso, read_json, write_json
 
 TICKET_TTL_SECONDS = 15 * 60
 RECHECK_SECONDS = 7  # leave room for the rest of the 10-second guard hook
@@ -222,11 +222,8 @@ def _refresh(repo, gh, now_stamp, fetch):
     return reasons
 
 
-def _required_checks(gh, repo, number, pr, head):
-    from . import review, review_checks, review_policy
-    text, where = review.base_policy(gh, repo, (pr.get("base") or {}).get("ref"))
-    policy = review_policy.parse_policy(text, where) if text is not None else {}
-    return review_checks.block_reasons(gh, repo, number, pr, head, policy.get("required_checks", []))
+def _requirements(text, where):
+    return review_policy.parse_policy(text, where).get("required_checks", []) if text is not None else []
 
 
 def gate(url, gh=None, now=None, fetch=None) -> dict:
@@ -260,6 +257,7 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
         pr = json.loads(gh([f"repos/{repo}/pulls/{number}"]))
         head = ((pr.get("head") or {}).get("sha") or "").lower()
         ms = (pr.get("mergeable_state") or "unknown").lower()
+        base = (pr.get("base") or {}).get("ref")
     except (AFError, ValueError, AttributeError, TypeError) as e:
         reasons.append(f"could not read the pull request from GitHub: {str(e)[:150]}")
         return out
@@ -284,6 +282,10 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
                            f"not the current head {head[:12]}")
         else:
             entry = (doc.get("heads") or {}).get(doc["latest"])
+            classified_base = ((entry or {}).get("pr") or {}).get("base")
+            if not classified_base or classified_base != base:
+                reasons.append(f"classified against base {classified_base or '?'}, not {base}: "
+                               "classify and record it again")
     tier = ((entry or {}).get("risk") or {}).get("tier")
     out["tier"] = tier
     if entry and tier not in tiers:
@@ -297,9 +299,18 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
 
     if head and SHA_RE.match(head):
         try:
-            reasons += _required_checks(gh, repo, number, pr, head)
-        except (AFError, ValueError, AttributeError, TypeError, OSError, RecursionError) as e:
-            reasons.append(f"could not verify required checks: {e}")
+            diff, text, where, info = review.pr_source(clean, gh=gh)
+            if (info["head_sha"] or "").lower() != head or info["base"] != base:
+                raise AFError("the PR head or base changed while reading the review policy")
+            base_sha = info["base_sha"]
+            report = review.floor_report(diff, text, where)
+            if tier in review_policy.TIERS and review_policy.rank(tier) < review_policy.rank(report["floor"]):
+                categories = ", ".join(c["id"] for c in report["categories"])
+                reasons.append(f"classified {tier}, but the current floor is {report['floor']} ({categories}): "
+                               "classify and record it again")
+            reasons += review_checks.block_reasons(gh, repo, number, pr, base_sha, head, _requirements(text, where))
+        except review_checks.READ_ERRORS as e:
+            reasons.append(f"could not verify the current floor and required checks: {e}")
         try:
             green = review.ci_green(gh, repo, head)
         except (AttributeError, TypeError, ValueError):
@@ -329,17 +340,23 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
     stamp = now or now_iso()
     issued = parse_iso(stamp) or datetime.datetime.now(datetime.timezone.utc)
     expires = (issued + datetime.timedelta(seconds=TICKET_TTL_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    ticket = {"repo": repo.lower(), "number": number, "head_sha": head, "base": pr["base"]["ref"], "tier": tier,
-              "issued_at": stamp, "expires_at": expires}
+    ticket = {"repo": repo.lower(), "number": number, "head_sha": head, "base": base, "base_sha": base_sha,
+              "tier": tier, "issued_at": stamp, "expires_at": expires}
     paths.ensure_layout()
     with locked(paths.lock_file()):
         tickets_dir().mkdir(parents=True, exist_ok=True)
         f = review.store_file(repo, number)
-        d = read_json(f, None)
-        if isinstance(d, dict):
-            d["agent_merge"] = {"head_sha": head, "tier": tier, "ticket_at": stamp}
-            write_json(f, d)
-        write_json(ticket_file(repo, number), ticket)
+        previous = f.read_text(encoding="utf-8")
+        d = json.loads(previous)
+        d["agent_merge"] = {"head_sha": head, "tier": tier, "ticket_at": stamp}
+        write_json(f, d)
+        target = ticket_file(repo, number)
+        try:
+            write_json(target, ticket)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            atomic_write(f, previous)
+            raise
     out.update(allowed=True, ticket=ticket,
                command=f"gh pr merge {clean} --match-head-commit {head} {method}")
     return out
@@ -363,8 +380,11 @@ def check_ticket(repo, number, head_sha, now=None):
     if not isinstance(t.get("base"), str) or not t["base"].strip():
         return "the merge ticket has no base: run the gate again"
 
+    if not isinstance(t.get("base_sha"), str) or not SHA_RE.fullmatch(t["base_sha"].lower()):
+        return "the merge ticket has no valid base SHA: run the gate again"
+
     # All gh calls share one deadline, including pagination. Also check after the last response.
-    from . import prs
+    from . import prs, review
     deadline = monotonic() + RECHECK_SECONDS
 
     def remaining():
@@ -380,13 +400,21 @@ def check_ticket(repo, number, head_sha, now=None):
         pr = json.loads(gh([f"repos/{repo}/pulls/{number}"]))
         if pr["head"]["sha"].lower() != head_sha.lower() or pr["base"]["ref"] != t["base"]:
             return "the PR head or base changed: run the gate again"
-        reasons = _required_checks(gh, repo, number, pr, head_sha.lower())
+        text, where, base_sha = review.base_policy(gh, repo, t["base"])
+        requirements = _requirements(text, where)
+        if requirements and base_sha != t["base_sha"]:
+            return "the base branch moved: run the gate again"
+        reasons = review_checks.block_reasons(gh, repo, number, pr, base_sha, head_sha.lower(), requirements)
+        if reasons:
+            return "; ".join(reasons)
+        if not now and datetime.datetime.now(datetime.timezone.utc) >= exp:
+            return "the merge ticket expired during recheck: run the gate again"
+        if read_json(ticket_file(repo, number), None) != t:
+            return "the merge ticket was revoked or replaced: run the gate again"
         remaining()
-    except (AFError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+    except review_checks.READ_ERRORS as e:
         return f"could not recheck the merge ticket: {e}"
-    if not now and datetime.datetime.now(datetime.timezone.utc) >= exp:
-        return "the merge ticket expired during recheck: run the gate again"
-    return "; ".join(reasons) if reasons else None
+    return None
 
 
 def format_gate(r) -> str:

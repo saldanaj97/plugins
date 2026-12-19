@@ -55,20 +55,28 @@ def _default_gh(args, paginate=False):
 
 
 def base_policy(gh, repo, base):
-    """Only HTTP 404 means no policy. An empty file still has to pass JSON validation."""
+    """Resolve the tip once. Only a 404 reading the file at that commit means no policy."""
     if not isinstance(base, str) or not base.strip():
         raise AFError(f"{rp.REPO_POLICY_PATH}: missing PR base ref")
     where = f"{repo}@{base}:{rp.REPO_POLICY_PATH}"
     try:
+        ref = json.loads(gh([f"repos/{repo}/git/ref/heads/{quote(base, safe='/')}"]))
+        sha = ref["object"]["sha"]
+        if (ref["ref"] != f"refs/heads/{base}" or ref["object"]["type"] != "commit"
+                or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha)):
+            raise AFError("invalid branch ref or commit")
+    except (AFError, ValueError, TypeError, KeyError) as e:
+        raise AFError(f"{where}: could not resolve base branch: {e}") from e
+    try:
         text = gh(["-H", "Accept: application/vnd.github.raw",
-                   f"repos/{repo}/contents/{rp.REPO_POLICY_PATH}?ref={quote(base, safe='/')}"])
+                   f"repos/{repo}/contents/{rp.REPO_POLICY_PATH}?ref={sha}"])
     except AFError as e:
         if re.search(r"\bHTTP 404\b", str(e)):
-            return None, None
+            return None, None, sha
         raise AFError(f"{where}: could not read the base policy: {e}") from e
     if not isinstance(text, str):
         raise AFError(f"{where}: invalid policy response")
-    return text, where
+    return text, where, sha
 
 
 def pr_source(url, gh=None):
@@ -79,9 +87,9 @@ def pr_source(url, gh=None):
     pr = json.loads(gh([f"repos/{owner}/{name}/pulls/{number}"]))
     diff = gh(["-H", "Accept: application/vnd.github.v3.diff", f"repos/{owner}/{name}/pulls/{number}"])
     base = (pr.get("base") or {}).get("ref")
-    text, where = base_policy(gh, f"{owner}/{name}", base)
+    text, where, base_sha = base_policy(gh, f"{owner}/{name}", base)
     info = {"repo": f"{owner}/{name}", "number": number, "url": clean, "title": pr.get("title") or "",
-            "base": base, "head_sha": (pr.get("head") or {}).get("sha"),
+            "base": base, "base_sha": base_sha, "head_sha": (pr.get("head") or {}).get("sha"),
             "author": (pr.get("user") or {}).get("login"), "state": pr.get("state"),
             "merged": bool(pr.get("merged_at"))}
     return diff, text, where, info

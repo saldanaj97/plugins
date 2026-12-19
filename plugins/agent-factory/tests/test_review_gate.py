@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from unittest import mock
@@ -13,12 +14,14 @@ from urllib.parse import parse_qs, urlsplit
 from helpers import FactoryTestCase
 from test_guard import GuardTestCase
 from test_review_calibrate import stored
+from test_review_policy import diff_for
 
 from agent_factory import lessons, paths, prs, projects, review, review_calibrate as rc, review_gate as rg
 from agent_factory.util import AFError, write_json
 
 SHA = "a" * 40
 OTHER = "b" * 40
+TIP = "c" * 40
 URL = "https://github.com/o/r/pull/12"
 MERGE = f"gh pr merge {URL} --match-head-commit {SHA} --merge"
 
@@ -40,9 +43,13 @@ class GateGH:
             return json.dumps({"state": self.state, "draft": self.draft, "merged": False,
                                "mergeable_state": self.mergeable, "head": {"sha": self.head},
                                "base": {"ref": "main"}})
+        if path == "repos/o/r/git/ref/heads/main":
+            return json.dumps({"ref": "refs/heads/main", "object": {"type": "commit", "sha": TIP}})
+        if path == "-H" and args[-1] == "repos/o/r/pulls/12":
+            return diff_for("README.md", ["hi"])
         url = urlsplit(args[-1])
         if (path == "-H" and url.path == "repos/o/r/contents/.agents/review-policy.json"
-                and parse_qs(url.query) == {"ref": ["main"]}):
+                and parse_qs(url.query) == {"ref": [TIP]}):
             raise AFError("gh api failed: HTTP 404")
         m = re.fullmatch(r"repos/o/r/pulls/(\d+)", path)
         if m:  # the repo-scoped sync reads every stored PR that isn't merged yet
@@ -93,10 +100,27 @@ class GateTest(GateCase):
         self.assertTrue(r["allowed"], r["reasons"])
         self.assertEqual(r["command"], MERGE)
         self.assertEqual(r["ticket"]["base"], "main")
+        self.assertEqual(r["ticket"]["base_sha"], TIP)
         t = json.loads(rg.ticket_file("o/r", 12).read_text())
         self.assertEqual((t["head_sha"], t["number"], t["expires_at"]), (SHA, 12, "2026-12-20T00:15:00Z"))
         doc = json.loads(review.store_file("o/r", 12).read_text())
         self.assertEqual(doc["agent_merge"]["head_sha"], SHA)
+
+    def test_ticket_write_failure_restores_record_and_leaves_no_ticket(self):
+        record = stored(tier="low", agent_merge={"head_sha": OTHER, "tier": "medium"})
+        previous = record.read_bytes()
+        target = rg.ticket_file("o/r", 12)
+
+        def fail_after_write(path, data):
+            write_json(path, data)
+            if path == target:
+                self.assertEqual(json.loads(record.read_text())["agent_merge"]["head_sha"], SHA)
+                raise OSError("ticket write failed")
+
+        with mock.patch.object(rg, "write_json", fail_after_write), self.assertRaisesRegex(OSError, "ticket write"):
+            self.gate()
+        self.assertFalse(target.exists())
+        self.assertEqual(record.read_bytes(), previous)
 
     def test_untracked_pr_waits_for_the_user(self):
         write_json(prs.store_path(), {"tracked": {}})
@@ -439,7 +463,8 @@ class TicketTest(GateCase):
     def ticket(self, head=SHA, expires="2026-12-20T00:15:00Z", base="main"):
         rg.tickets_dir().mkdir(parents=True, exist_ok=True)
         write_json(rg.ticket_file("o/r", 12), {"repo": "o/r", "number": 12, "head_sha": head,
-                                               "base": base, "issued_at": "2026-12-20T00:00:00Z", "expires_at": expires})
+                                               "base": base, "base_sha": TIP,
+                                               "issued_at": "2026-12-20T00:00:00Z", "expires_at": expires})
 
     def test_matching_fresh_ticket(self):
         self.ticket()
@@ -453,6 +478,42 @@ class TicketTest(GateCase):
             self.assertIsNone(rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
         self.ticket(base=None)
         self.assertIn("run the gate again", rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
+
+    def test_ticket_needs_base_sha_and_survives_only_if_unchanged(self):
+        target = rg.ticket_file("o/r", 12)
+        self.ticket()
+        data = json.loads(target.read_text())
+        del data["base_sha"]
+        write_json(target, data)
+        now = "2026-12-20T00:05:00Z"
+        self.assertIn("run the gate again", rg.check_ticket("o/r", 12, SHA, now=now))
+        for replaced in (True, False):
+            with self.subTest(replaced=replaced):
+                self.ticket()
+
+                def api(args, paginate, timeout):
+                    if args[0] == "-H":
+                        if replaced:
+                            self.ticket(head=OTHER)
+                        else:
+                            target.unlink()
+                    return GateGH()(args, paginate)
+
+                with mock.patch.object(prs, "_gh", api):
+                    self.assertIn("revoked or replaced", rg.check_ticket("o/r", 12, SHA, now=now))
+
+    def test_deadline_includes_the_last_response(self):
+        self.ticket()
+        clock = [0]
+
+        def api(args, paginate, timeout):
+            if args[0] == "-H":
+                clock[0] += rg.RECHECK_SECONDS + 1
+                return "{}"
+            return GateGH()(args, paginate)
+
+        with mock.patch.object(prs, "_gh", api), mock.patch.object(rg, "monotonic", lambda: clock[0]):
+            self.assertIn("deadline", rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
 
     def test_interrupted_gate_revokes_earlier_ticket(self):
         self.ticket()
@@ -492,7 +553,9 @@ from urllib.parse import parse_qs, urlsplit
 url = urlsplit(sys.argv[-1])
 if url.path == "repos/o/r/pulls/12":
     print(json.dumps({"head": {"sha": "a" * 40}, "base": {"ref": "main"}}))
-elif url.path == "repos/o/r/contents/.agents/review-policy.json" and parse_qs(url.query) == {"ref": ["main"]}:
+elif url.path == "repos/o/r/git/ref/heads/main":
+    print(json.dumps({"ref": "refs/heads/main", "object": {"type": "commit", "sha": "c" * 40}}))
+elif url.path == "repos/o/r/contents/.agents/review-policy.json" and parse_qs(url.query) == {"ref": ["c" * 40]}:
     print("{}")
 else:
     sys.exit("unexpected gh call")
@@ -507,7 +570,25 @@ else:
         d = self.data / "state" / "merge-tickets"
         d.mkdir(parents=True, exist_ok=True)
         write_json(d / "o--r--12.json", {"repo": "o/r", "number": 12, "head_sha": head,
-                                       "base": "main", "expires_at": exp.strftime("%Y-%m-%dT%H:%M:%SZ")})
+                                       "base": "main", "base_sha": TIP, "expires_at": exp.strftime("%Y-%m-%dT%H:%M:%SZ")})
+
+    def test_guard_arms_a_wall_clock_alarm_around_ticket_use(self):
+        import guard
+        observed = []
+
+        def check(*args):
+            observed.append(signal.getitimer(signal.ITIMER_REAL)[0])
+
+        previous = signal.getsignal(signal.SIGALRM)
+        try:
+            with mock.patch.object(rg, "check_ticket", check):
+                self.assertIsNone(guard.lead_merge_problem(MERGE))
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+            self.assertEqual(len(observed), 1)
+            self.assertTrue(0 < observed[0] <= rg.RECHECK_SECONDS)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
 
     def test_lead_merges_with_a_fresh_ticket(self):
         self.ticket()
