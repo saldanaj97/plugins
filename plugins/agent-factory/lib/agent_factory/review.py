@@ -54,6 +54,23 @@ def _default_gh(args, paginate=False):
     return prs._gh(args, paginate=paginate)
 
 
+def base_policy(gh, repo, base):
+    """Only HTTP 404 means no policy. An empty file still has to pass JSON validation."""
+    if not isinstance(base, str) or not base.strip():
+        raise AFError(f"{rp.REPO_POLICY_PATH}: missing PR base ref")
+    where = f"{repo}@{base}:{rp.REPO_POLICY_PATH}"
+    try:
+        text = gh(["-H", "Accept: application/vnd.github.raw",
+                   f"repos/{repo}/contents/{rp.REPO_POLICY_PATH}?ref={quote(base, safe='/')}"])
+    except AFError as e:
+        if re.search(r"\bHTTP 404\b", str(e)):
+            return None, None
+        raise AFError(f"{where}: could not read the base policy: {e}") from e
+    if not isinstance(text, str):
+        raise AFError(f"{where}: invalid policy response")
+    return text, where
+
+
 def pr_source(url, gh=None):
     """(diff text, repo policy text or None, where, pr info) for a GitHub pull request."""
     from . import prs
@@ -61,15 +78,8 @@ def pr_source(url, gh=None):
     owner, name, number, clean = prs.parse_url(url)
     pr = json.loads(gh([f"repos/{owner}/{name}/pulls/{number}"]))
     diff = gh(["-H", "Accept: application/vnd.github.v3.diff", f"repos/{owner}/{name}/pulls/{number}"])
-    base = (pr.get("base") or {}).get("ref") or "main"
-    try:
-        text = gh(["-H", "Accept: application/vnd.github.raw",
-                   f"repos/{owner}/{name}/contents/{rp.REPO_POLICY_PATH}?ref={quote(base, safe='/')}"])
-        where = f"{owner}/{name}@{base}:{rp.REPO_POLICY_PATH}"
-    except AFError as e:
-        if "404" not in str(e) and "Not Found" not in str(e):
-            raise
-        text, where = None, None
+    base = (pr.get("base") or {}).get("ref")
+    text, where = base_policy(gh, f"{owner}/{name}", base)
     info = {"repo": f"{owner}/{name}", "number": number, "url": clean, "title": pr.get("title") or "",
             "base": base, "head_sha": (pr.get("head") or {}).get("sha"),
             "author": (pr.get("user") or {}).get("login"), "state": pr.get("state"),
@@ -103,7 +113,8 @@ def floor_report(diff_text, repo_policy_text=None, repo_policy_where=None, globa
     """The floor of a diff, or with planned (a list of paths) the preliminary floor of planned paths:
     path globs only, since no added lines exist yet, so it never reaches critical by itself."""
     g = rp.load_global(global_path)
-    repo_doc = rp.parse_policy(repo_policy_text, repo_policy_where or "repo policy") if repo_policy_text else None
+    repo_doc = (rp.parse_policy(repo_policy_text, repo_policy_where or "repo policy")
+                if repo_policy_text is not None else None)
     policy, warnings = rp.merge(g, repo_doc)
     if planned is not None:
         files = rp.planned_files(planned)

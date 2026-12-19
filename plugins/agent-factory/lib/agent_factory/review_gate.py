@@ -23,7 +23,7 @@ What the gate requires, in order (the first failures are all reported, so one ru
 5. Its tier is allowed: low, plus medium only when the project allows medium or the user accepted a
    relaxation for the medium tier (`review relax --scope medium`, an active lesson).
 6. No critical or high concern in the packet.
-7. CI is green on the head (the same rule as low eligibility: something ran and passed).
+7. CI is green on the head and every check required by the base policy for the changed paths passed.
 8. Every review thread is resolved.
 9. The PR is not waiting on its 10% audit: only the main session records audits.
 
@@ -223,7 +223,7 @@ def _refresh(repo, gh, now_stamp, fetch):
 def gate(url, gh=None, now=None, fetch=None) -> dict:
     """Check every condition; write a ticket only when all pass. Never merges and never writes to GitHub.
     `fetch(root)` returns None on success or an error string (tests inject it)."""
-    from . import prs, review
+    from . import prs, review, review_checks, review_policy
     from .review_calibrate import audit_status
     gh = gh or review._default_gh
     repo, number, clean = parse_url(url)
@@ -248,16 +248,16 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
 
     try:
         pr = json.loads(gh([f"repos/{repo}/pulls/{number}"]))
-    except (AFError, ValueError) as e:
+        head = ((pr.get("head") or {}).get("sha") or "").lower()
+        ms = (pr.get("mergeable_state") or "unknown").lower()
+    except (AFError, ValueError, AttributeError, TypeError) as e:
         reasons.append(f"could not read the pull request from GitHub: {str(e)[:150]}")
         return out
-    head = ((pr.get("head") or {}).get("sha") or "").lower()
     out["head_sha"] = head
     if pr.get("state") != "open" or pr.get("merged"):
         reasons.append(f"the pull request is {'merged' if pr.get('merged') else pr.get('state')}, not open")
     if pr.get("draft"):
         reasons.append("the pull request is a draft")
-    ms = (pr.get("mergeable_state") or "unknown").lower()
     if ms not in MERGEABLE:
         reasons.append(f"GitHub's merge state is {ms!r}, not clean (conflicts, blocked rules, failing or "
                        "pending checks, or not computed yet: run the gate again in a minute)")
@@ -286,7 +286,17 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
                        "(`review audit --pr`), then the gate can pass")
 
     if head and SHA_RE.match(head):
-        if not review.ci_green(gh, repo, head):
+        try:
+            text, where = review.base_policy(gh, repo, (pr.get("base") or {}).get("ref"))
+            policy = review_policy.parse_policy(text, where) if text is not None else {}
+            reasons += review_checks.block_reasons(gh, repo, number, pr, head, policy.get("required_checks", []))
+        except (AFError, ValueError, AttributeError, TypeError) as e:
+            reasons.append(f"could not verify required checks: {e}")
+        try:
+            green = review.ci_green(gh, repo, head)
+        except (AttributeError, TypeError, ValueError):
+            green = False  # malformed run or count
+        if not green:
             reasons.append("CI is not green on the head (nothing ran and passed, or a check failed or is pending)")
         try:
             open_threads = _threads_resolved(gh, repo, number)

@@ -2,8 +2,8 @@
 
 The global policy ships with the plugin (policy/review-policy.default.json). A repository may add
 .agents/review-policy.json; it can add categories, add paths and patterns, raise a floor and add
-low_eligible paths, never lower a floor. `floor()` reads a unified diff and returns the lowest tier
-any judge may give the change, the categories that set it, and a prior for the judge.
+low_eligible paths or require checks by path, never lower a floor. `floor()` reads a unified diff and
+returns the lowest tier any judge may give the change, the categories that set it, and a prior for the judge.
 
 Evidence names files, lines and pattern indexes only, never the matched text, so a leaked secret
 is not copied into the packet. Standard library only."""
@@ -18,7 +18,8 @@ from .util import AFError
 TIERS = ("low", "medium", "high", "critical")
 GLOBAL_VERSION = 1
 REPO_POLICY_PATH = ".agents/review-policy.json"
-TOP_KEYS = {"version", "note", "categories", "low_eligible", "low_eligible_add_only", "low_limits"}
+TOP_KEYS = {"version", "note", "categories", "low_eligible", "low_eligible_add_only", "low_limits",
+            "required_checks"}
 LIST_KEYS = ("low_eligible", "low_eligible_add_only")
 CAT_KEYS = {"label", "floor", "paths", "patterns", "critical_patterns", "not_in_tests", "note"}
 PATTERN_REF = re.compile(r"^pattern#(\d+)$")
@@ -45,9 +46,46 @@ def higher(a, b):
 
 # ------------------------------------------------------------------ loading and merging
 
+class _PolicyObject(dict):
+    """Keep duplicate keys visible until we know which required_checks entry to name."""
+
+    def __init__(self, pairs):
+        super().__init__()
+        self.duplicates = set()
+        for key, value in pairs:
+            if key in self:
+                self.duplicates.add(key)
+            self[key] = value
+
+
+def _check_requirements(doc, where):
+    if "required_checks" in doc.duplicates:
+        raise AFError(f"{where}: duplicate required_checks key")
+    entries = doc.get("required_checks", [])
+    if not isinstance(entries, list):
+        raise AFError(f"{where}: required_checks must be a list")
+    for i, entry in enumerate(entries):
+        label = f"{where}: required_checks[{i}]"
+        if not isinstance(entry, dict) or set(entry) != {"check", "paths"} or entry.duplicates:
+            raise AFError(f"{label} must contain exactly one check and one paths key")
+        if not isinstance(entry["check"], str) or not entry["check"].strip():
+            raise AFError(f"{label}.check must be a non-blank string")
+        if not isinstance(entry["paths"], list) or not entry["paths"]:
+            raise AFError(f"{label}.paths must be a non-empty list")
+        for j, path in enumerate(entry["paths"]):
+            if (not isinstance(path, str) or not path.strip() or path.startswith("/")
+                    or {".", ".."}.intersection(path.split("/"))):
+                raise AFError(f"{label}.paths[{j}] must be a non-blank relative pattern without . or .. segments")
+            try:
+                glob_regex(path)
+            except re.error as e:
+                raise AFError(f"{label}.paths[{j}] is an invalid glob: {e}") from e
+
+
 def _check(doc, where):
     if not isinstance(doc, dict):
         raise AFError(f"{where}: the policy must be a JSON object")
+    _check_requirements(doc, where)
     extra = set(doc) - TOP_KEYS
     if extra:
         raise AFError(f"{where}: unknown keys {sorted(extra)}; allowed: {sorted(TOP_KEYS)}")
@@ -107,8 +145,8 @@ def _check(doc, where):
 
 def parse_policy(text, where) -> dict:
     try:
-        doc = json.loads(text)
-    except ValueError as e:
+        doc = json.loads(text, object_pairs_hook=_PolicyObject)
+    except (ValueError, RecursionError) as e:
         raise AFError(f"{where}: not valid JSON: {e}")
     return _check(doc, where)
 
@@ -116,6 +154,8 @@ def parse_policy(text, where) -> dict:
 def load_global(path=None) -> dict:
     p = Path(path) if path else default_policy_path()
     doc = parse_policy(p.read_text(encoding="utf-8"), str(p))
+    if "required_checks" in doc:
+        raise AFError(f"{p}: only a repository policy may set required_checks")
     for cid, c in doc["categories"].items():
         if "floor" not in c:
             raise AFError(f"{p}: global category {cid} needs a floor")
@@ -163,7 +203,7 @@ def merge(global_doc, repo_doc=None):
         for k in LIST_KEYS:
             low[k] += [x for x in repo_doc.get(k, []) if x not in low[k]]
     return ({"version": global_doc.get("version", GLOBAL_VERSION), "categories": cats, "test_paths": test_paths,
-             "low_limits": limits, **low}, warnings)
+             "low_limits": limits, "required_checks": (repo_doc or {}).get("required_checks", []), **low}, warnings)
 
 
 # ------------------------------------------------------------------ globs

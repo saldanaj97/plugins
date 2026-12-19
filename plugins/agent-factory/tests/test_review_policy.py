@@ -211,6 +211,22 @@ class NotInTestsTest(FactoryTestCase):
 
 
 class RepoPolicyTest(FactoryTestCase):
+    def test_required_checks_are_strict_and_repo_only(self):
+        rule = {"check": "Build", "paths": ["app/**"]}
+        invalid = [None, "Build", {"check": "Build"}, dict(rule, extra=True),
+                   dict(rule, check=" "), dict(rule, check=1)]
+        invalid += [dict(rule, paths=paths) for paths in
+                    ([], "app/**", [None], [" "], ["/app"], ["app/./x"], ["../app"], ["app/.."], ["[z-a]"])]
+        for bad in invalid:
+            with self.subTest(entry=bad), self.assertRaisesRegex(AFError, r"policy.json: required_checks\[1\]"):
+                rp.parse_policy(json.dumps({"required_checks": [rule, bad]}), "policy.json")
+        with self.assertRaisesRegex(AFError, r"policy.json: required_checks\[0\]"):
+            rp.parse_policy('{"required_checks":[{"check":"x","paths":["app"],"paths":["docs"]}]}', "policy.json")
+        path = self.tmp / "global.json"
+        path.write_text('{"categories": {}, "required_checks": []}')
+        with self.assertRaisesRegex(AFError, "global.json.*required_checks"):
+            rp.load_global(path)
+
     def test_repo_policy_can_add_a_category_and_raise_a_floor(self):
         repo = {"categories": {
             "orders": {"floor": "critical", "paths": ["**/orders/**"], "patterns": ["\\bplace_order\\b"]},

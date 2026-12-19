@@ -36,7 +36,10 @@ class GateGH:
         path = args[0]
         if path == "repos/o/r/pulls/12":
             return json.dumps({"state": self.state, "draft": self.draft, "merged": False,
-                               "mergeable_state": self.mergeable, "head": {"sha": self.head}})
+                               "mergeable_state": self.mergeable, "head": {"sha": self.head},
+                               "base": {"ref": "main"}})
+        if path == "-H" and args[-1] == "repos/o/r/contents/.agents/review-policy.json?ref=main":
+            raise AFError("gh api failed: HTTP 404")
         m = re.fullmatch(r"repos/o/r/pulls/(\d+)", path)
         if m:  # the repo-scoped sync reads every stored PR that isn't merged yet
             if int(m.group(1)) not in self.others:

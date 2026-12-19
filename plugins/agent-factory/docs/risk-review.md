@@ -126,6 +126,7 @@ Claude Approvals: verified that it needs a Team or Enterprise Claude plan and th
 | 2026-12-10 | phase 5 | v5 is global for all repositories, as decided: its rule 1 (tagged code within the caps) applies to local `review record` too, where rule 2 still needs CI green or passing classifier checks. Only the no-CI path is CI-only | Decision 10 says "global for all repos" | Local factory PRs with green CI can now be low as tagged code |
 | 2026-12-10 | phase 5 | Post-merge runs on `push` to the default branch, not `pull_request` closed: a push run always uses the default branch's copy of the workflow, and the PAT merge triggers it | One trusted trigger for every merge, by CI or a person | A direct push to the default branch that isn't a PR's merge commit is ignored (no PR found for it) |
 | 2026-12-10 | phase 5, accepted risk | Prompt injection in a PR can make the review report no findings and a low tier. The floor, the size caps, the add-only tests rule, the audit sample and the tripwire are the backstops; no model output lowers a floor | Every model review has this exposure | A crafted small PR in no protected category could merge at low |
+| 2026-12-18 | phase 5 | Both merge gates enforce the base branch's `required_checks` for changed paths, independently of the risk tier | A workflow that never starts can leave a low-tier PR with only a passing scanner or no applicable CI | A missing job or incomplete GitHub response blocks merging. Repositories must update their CI pins and local plugins when adopting the key |
 
 ## 4. Risk policy
 
@@ -154,6 +155,32 @@ A category matches on changed paths (glob) or on added lines (regex). Path match
 - `low_eligible`: a repo may add paths that can be low risk (still subject to the floors).
 - `not_in_tests`: a repo may not set it. It is ignored with a warning, because exempting files lowers a floor.
 - Unknown keys are rejected, so a typo cannot silently drop a rule.
+
+### Required checks by path
+
+Add `required_checks` to the repository's `.agents/review-policy.json`. For example, this policy requires the iOS workflow when a PR touches the app or the shared states file.
+
+```json
+{
+  "required_checks": [
+    {"check": "workflow:.github/workflows/ios-tests.yml", "paths": ["ios/**", "templates/states.yml"]}
+  ]
+}
+```
+
+Both `agent-factory review gate` and the CI gate read the policy at the PR's base ref. A PR cannot exempt itself by editing its own copy. Each entry has exactly one non-blank `check` and a non-empty `paths` list of non-blank repository-relative globs without `.` or `..` segments. The normal policy glob rules apply to both names of a rename. Every matching entry must pass on the head SHA being approved.
+
+| Selector | What must pass |
+| --- | --- |
+| `workflow:<path>` | The newest `pull_request` run of that workflow, ignoring any `@ref` suffix. Its suite must contain at least one check run and every job must pass, even if GitHub reported overall success. |
+| Check name or `app:<slug>` | At least one matching check run and all matches must pass. |
+| `status:<context>` | The latest state for that commit status context must be `success`. |
+
+Only completed, successful runs count. Missing, skipped, neutral, cancelled, unfinished and failed checks block merging. The gates report the check, its state and a matching file. They also block on unreadable or incomplete evidence, including a paginated file count that disagrees with the PR. Only HTTP 404 means the policy file is absent. An empty file, a repeated key, `null` or a malformed requirement blocks merging. The global policy cannot set this key.
+
+Omitting the key or setting it to `[]` adds no requirement. A docs-only PR outside the listed paths follows the existing no-CI rules. Passing a requirement never makes CI green, changes the tier or waives other merge conditions. The section 9 `ci_checks` list still controls which checks count as validation.
+
+**Rollout.** Older pinned CI versions reject the new key. Bump the caller workflows' `uses` and `plugins_ref` pins together with the policy change, and update installed local plugins too.
 
 ### Factors the judge rates
 
