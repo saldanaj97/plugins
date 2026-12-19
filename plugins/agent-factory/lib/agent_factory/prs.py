@@ -62,10 +62,10 @@ def parse_url(url: str):
     return m.group(1), m.group(2), int(m.group(3)), u
 
 
-def _gh(args, paginate=False):
+def _gh(args, paginate=False, timeout=120):
     cmd = ["gh", "api"] + (["--paginate"] if paginate else []) + list(args)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
     except FileNotFoundError:
         raise AFError("gh is not installed; the prs commands need the GitHub CLI")
     except subprocess.SubprocessError as e:

@@ -35,11 +35,13 @@ import json
 import os
 import re
 import subprocess
+from time import monotonic
 
 from . import paths
 from .util import AFError, locked, now_iso, parse_iso, read_json, write_json
 
 TICKET_TTL_SECONDS = 15 * 60
+RECHECK_SECONDS = 7  # leave room for the rest of the 10-second guard hook
 MODES = ("off", "low", "medium")
 DEFAULT_MODE = "low"
 MERGEABLE = ("clean", "has_hooks")
@@ -220,13 +222,21 @@ def _refresh(repo, gh, now_stamp, fetch):
     return reasons
 
 
+def _required_checks(gh, repo, number, pr, head):
+    from . import review, review_checks, review_policy
+    text, where = review.base_policy(gh, repo, (pr.get("base") or {}).get("ref"))
+    policy = review_policy.parse_policy(text, where) if text is not None else {}
+    return review_checks.block_reasons(gh, repo, number, pr, head, policy.get("required_checks", []))
+
+
 def gate(url, gh=None, now=None, fetch=None) -> dict:
     """Check every condition; write a ticket only when all pass. Never merges and never writes to GitHub.
     `fetch(root)` returns None on success or an error string (tests inject it)."""
-    from . import prs, review, review_checks, review_policy
+    from . import prs, review
     from .review_calibrate import audit_status
     gh = gh or review._default_gh
     repo, number, clean = parse_url(url)
+    ticket_file(repo, number).unlink(missing_ok=True)  # a denied or interrupted gate revokes the old ticket
     reasons = []
     out = {"repo": repo, "number": number, "url": clean, "allowed": False, "reasons": reasons}
 
@@ -287,10 +297,8 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
 
     if head and SHA_RE.match(head):
         try:
-            text, where = review.base_policy(gh, repo, (pr.get("base") or {}).get("ref"))
-            policy = review_policy.parse_policy(text, where) if text is not None else {}
-            reasons += review_checks.block_reasons(gh, repo, number, pr, head, policy.get("required_checks", []))
-        except (AFError, ValueError, AttributeError, TypeError) as e:
+            reasons += _required_checks(gh, repo, number, pr, head)
+        except (AFError, ValueError, AttributeError, TypeError, OSError, RecursionError) as e:
             reasons.append(f"could not verify required checks: {e}")
         try:
             green = review.ci_green(gh, repo, head)
@@ -321,17 +329,17 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
     stamp = now or now_iso()
     issued = parse_iso(stamp) or datetime.datetime.now(datetime.timezone.utc)
     expires = (issued + datetime.timedelta(seconds=TICKET_TTL_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    ticket = {"repo": repo.lower(), "number": number, "head_sha": head, "tier": tier,
+    ticket = {"repo": repo.lower(), "number": number, "head_sha": head, "base": pr["base"]["ref"], "tier": tier,
               "issued_at": stamp, "expires_at": expires}
     paths.ensure_layout()
     with locked(paths.lock_file()):
         tickets_dir().mkdir(parents=True, exist_ok=True)
-        write_json(ticket_file(repo, number), ticket)
         f = review.store_file(repo, number)
         d = read_json(f, None)
         if isinstance(d, dict):
             d["agent_merge"] = {"head_sha": head, "tier": tier, "ticket_at": stamp}
             write_json(f, d)
+        write_json(ticket_file(repo, number), ticket)
     out.update(allowed=True, ticket=ticket,
                command=f"gh pr merge {clean} --match-head-commit {head} {method}")
     return out
@@ -352,7 +360,33 @@ def check_ticket(repo, number, head_sha, now=None):
     at = parse_iso(now) if now else datetime.datetime.now(datetime.timezone.utc)
     if exp is None or at is None or at >= exp:
         return "the merge ticket expired: run the gate again"
-    return None
+    if not isinstance(t.get("base"), str) or not t["base"].strip():
+        return "the merge ticket has no base: run the gate again"
+
+    # All gh calls share one deadline, including pagination. Also check after the last response.
+    from . import prs
+    deadline = monotonic() + RECHECK_SECONDS
+
+    def remaining():
+        seconds = deadline - monotonic()
+        if seconds <= 0:
+            raise AFError("merge ticket recheck deadline exceeded")
+        return seconds
+
+    def gh(args, paginate=False):
+        return prs._gh(args, paginate=paginate, timeout=remaining())
+
+    try:
+        pr = json.loads(gh([f"repos/{repo}/pulls/{number}"]))
+        if pr["head"]["sha"].lower() != head_sha.lower() or pr["base"]["ref"] != t["base"]:
+            return "the PR head or base changed: run the gate again"
+        reasons = _required_checks(gh, repo, number, pr, head_sha.lower())
+        remaining()
+    except (AFError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+        return f"could not recheck the merge ticket: {e}"
+    if not now and datetime.datetime.now(datetime.timezone.utc) >= exp:
+        return "the merge ticket expired during recheck: run the gate again"
+    return "; ".join(reasons) if reasons else None
 
 
 def format_gate(r) -> str:

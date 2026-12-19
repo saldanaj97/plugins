@@ -6,7 +6,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from helpers import FactoryTestCase
 from test_guard import GuardTestCase
@@ -38,7 +40,9 @@ class GateGH:
             return json.dumps({"state": self.state, "draft": self.draft, "merged": False,
                                "mergeable_state": self.mergeable, "head": {"sha": self.head},
                                "base": {"ref": "main"}})
-        if path == "-H" and args[-1] == "repos/o/r/contents/.agents/review-policy.json?ref=main":
+        url = urlsplit(args[-1])
+        if (path == "-H" and url.path == "repos/o/r/contents/.agents/review-policy.json"
+                and parse_qs(url.query) == {"ref": ["main"]}):
             raise AFError("gh api failed: HTTP 404")
         m = re.fullmatch(r"repos/o/r/pulls/(\d+)", path)
         if m:  # the repo-scoped sync reads every stored PR that isn't merged yet
@@ -88,6 +92,7 @@ class GateTest(GateCase):
         r = self.gate()
         self.assertTrue(r["allowed"], r["reasons"])
         self.assertEqual(r["command"], MERGE)
+        self.assertEqual(r["ticket"]["base"], "main")
         t = json.loads(rg.ticket_file("o/r", 12).read_text())
         self.assertEqual((t["head_sha"], t["number"], t["expires_at"]), (SHA, 12, "2026-12-20T00:15:00Z"))
         doc = json.loads(review.store_file("o/r", 12).read_text())
@@ -431,14 +436,30 @@ class GateRevertTest(FactoryTestCase):
 
 
 class TicketTest(GateCase):
-    def ticket(self, head=SHA, expires="2026-12-20T00:15:00Z"):
+    def ticket(self, head=SHA, expires="2026-12-20T00:15:00Z", base="main"):
         rg.tickets_dir().mkdir(parents=True, exist_ok=True)
         write_json(rg.ticket_file("o/r", 12), {"repo": "o/r", "number": 12, "head_sha": head,
-                                               "issued_at": "2026-12-20T00:00:00Z", "expires_at": expires})
+                                               "base": base, "issued_at": "2026-12-20T00:00:00Z", "expires_at": expires})
 
     def test_matching_fresh_ticket(self):
         self.ticket()
-        self.assertIsNone(rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
+
+        def api(args, paginate, timeout):
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 7)
+            return GateGH()(args, paginate)
+
+        with mock.patch.object(prs, "_gh", api):
+            self.assertIsNone(rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
+        self.ticket(base=None)
+        self.assertIn("run the gate again", rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
+
+    def test_interrupted_gate_revokes_earlier_ticket(self):
+        self.ticket()
+        with mock.patch.object(prs, "tracked", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.gate()
+        self.assertFalse(rg.ticket_file("o/r", 12).exists())
 
     def test_missing_other_head_expired_or_bad_sha(self):
         self.assertIn("no merge ticket", rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
@@ -461,12 +482,32 @@ class SyncAttributionTest(GateCase):
 
 
 class GuardMergeTest(GuardTestCase):
+    def setUp(self):
+        super().setUp()
+        fake = self.tmp / "gh"
+        fake.write_text(f"#!{sys.executable}\n" + """import json
+import sys
+from urllib.parse import parse_qs, urlsplit
+
+url = urlsplit(sys.argv[-1])
+if url.path == "repos/o/r/pulls/12":
+    print(json.dumps({"head": {"sha": "a" * 40}, "base": {"ref": "main"}}))
+elif url.path == "repos/o/r/contents/.agents/review-policy.json" and parse_qs(url.query) == {"ref": ["main"]}:
+    print("{}")
+else:
+    sys.exit("unexpected gh call")
+""")
+        fake.chmod(0o755)
+
+    def env(self, **extra):
+        return super().env(PATH=str(self.tmp) + os.pathsep + os.environ["PATH"], **extra)
+
     def ticket(self, head=SHA, minutes=10):
         exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes))
         d = self.data / "state" / "merge-tickets"
         d.mkdir(parents=True, exist_ok=True)
         write_json(d / "o--r--12.json", {"repo": "o/r", "number": 12, "head_sha": head,
-                                       "expires_at": exp.strftime("%Y-%m-%dT%H:%M:%SZ")})
+                                       "base": "main", "expires_at": exp.strftime("%Y-%m-%dT%H:%M:%SZ")})
 
     def test_lead_merges_with_a_fresh_ticket(self):
         self.ticket()
@@ -479,6 +520,9 @@ class GuardMergeTest(GuardTestCase):
         self.ticket(head=OTHER)
         self.assertBlocked(self.bash("lead-eng", MERGE))
         self.ticket(minutes=-1)
+        self.assertBlocked(self.bash("lead-eng", MERGE))
+        self.ticket()
+        (self.tmp / "gh").write_text("#!/bin/sh\nexit 1\n")
         self.assertBlocked(self.bash("lead-eng", MERGE))
 
     def test_only_the_plain_form_passes(self):

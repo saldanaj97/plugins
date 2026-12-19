@@ -68,8 +68,9 @@ def _check_requirements(doc, where):
         label = f"{where}: required_checks[{i}]"
         if not isinstance(entry, dict) or set(entry) != {"check", "paths"} or entry.duplicates:
             raise AFError(f"{label} must contain exactly one check and one paths key")
-        if not isinstance(entry["check"], str) or not entry["check"].strip():
-            raise AFError(f"{label}.check must be a non-blank string")
+        if not isinstance(entry["check"], str) or not re.fullmatch(
+                r"workflow:\.github/workflows/[^/\r\n]+\.ya?ml", entry["check"]):
+            raise AFError(f"{label}.check must name workflow:.github/workflows/<file>.yml or .yaml")
         if not isinstance(entry["paths"], list) or not entry["paths"]:
             raise AFError(f"{label}.paths must be a non-empty list")
         for j, path in enumerate(entry["paths"]):
@@ -243,7 +244,7 @@ def glob_regex(pattern):
         else:
             out.append(re.escape(c))
             i += 1
-    rx = re.compile("^" + "".join(out) + "$", re.IGNORECASE)
+    rx = re.compile("^" + "".join(out) + r"\Z", re.IGNORECASE | re.DOTALL)
     _GLOB_CACHE[pattern] = rx
     return rx
 

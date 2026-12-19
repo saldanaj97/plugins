@@ -30,6 +30,21 @@ class GlobTest(FactoryTestCase):
         self.assertTrue(rp.path_matches("supabase/migrations/001.sql", "**/migrations/**"))
         self.assertFalse(rp.path_matches("src/migrate.ts", "**/migrations/**"))
 
+    def test_newlines_do_not_hide_paths_or_create_a_false_low_extension(self):
+        self.assertTrue(rp.path_matches("ios/one\ntwo.swift", "ios/**"))
+        self.assertFalse(rp.path_matches("x.md\n", "*.md"))
+        merged, _ = policy()
+        for path, floor, eligible in (("ios/one\ntwo.swift", "low", False), ("x.md\n", "low", False),
+                                      ("one\ntwo/test.swift", "low", False), ("one\ntwo/readme.md", "low", True),
+                                      ("one\ntwo/auth/file.swift", "high", False),
+                                      ("one\ntwo/package.json", "low", False)):
+            with self.subTest(path=path):
+                row = {"path": path, "added": [], "removed": 0, "binary": False}
+                report = rp.floor_files([row], merged)
+                self.assertEqual((report["floor"], report["low_eligible"]), (floor, eligible))
+                if path.endswith("package.json"):
+                    self.assertFalse(report["low_code_eligible"])
+
     def test_pattern_without_slash_matches_file_name_anywhere(self):
         self.assertTrue(rp.path_matches("deep/dir/Dockerfile", "Dockerfile"))
         self.assertFalse(rp.path_matches("Dockerfile.md/x", "Dockerfile"))
@@ -212,16 +227,20 @@ class NotInTestsTest(FactoryTestCase):
 
 class RepoPolicyTest(FactoryTestCase):
     def test_required_checks_are_strict_and_repo_only(self):
-        rule = {"check": "Build", "paths": ["app/**"]}
+        rule = {"check": "workflow:.github/workflows/check.yaml", "paths": ["app/**"]}
         invalid = [None, "Build", {"check": "Build"}, dict(rule, extra=True),
                    dict(rule, check=" "), dict(rule, check=1)]
+        invalid += [dict(rule, check=check) for check in
+                    ("Build", "app:builder", "status:external", "workflow:check.yml", "workflow:.github/workflows/.yml",
+                     "workflow:.github/workflows/sub/x.yml", "workflow:.github/workflows/check.yml@refs/heads/main")]
         invalid += [dict(rule, paths=paths) for paths in
                     ([], "app/**", [None], [" "], ["/app"], ["app/./x"], ["../app"], ["app/.."], ["[z-a]"])]
         for bad in invalid:
             with self.subTest(entry=bad), self.assertRaisesRegex(AFError, r"policy.json: required_checks\[1\]"):
                 rp.parse_policy(json.dumps({"required_checks": [rule, bad]}), "policy.json")
         with self.assertRaisesRegex(AFError, r"policy.json: required_checks\[0\]"):
-            rp.parse_policy('{"required_checks":[{"check":"x","paths":["app"],"paths":["docs"]}]}', "policy.json")
+            rp.parse_policy('{"required_checks":[{"check":"workflow:.github/workflows/x.yml",'
+                            '"paths":["app"],"paths":["docs"]}]}', "policy.json")
         path = self.tmp / "global.json"
         path.write_text('{"categories": {}, "required_checks": []}')
         with self.assertRaisesRegex(AFError, "global.json.*required_checks"):

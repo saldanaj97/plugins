@@ -25,7 +25,7 @@ Only lead-eng opens pull requests. lead-eng and worker-implementer may git push;
 
 Merging (phase 4 of risk review, docs/risk-review.md): lead-eng alone may merge, and only with one plain
 `gh pr merge <full PR URL> --match-head-commit <sha> [--merge|--squash|--rebase] [--delete-branch]`
-backed by a fresh merge ticket from `agent-factory review gate` for that PR and head. This check fails
+backed by a fresh merge ticket from `agent-factory review gate` for that PR, head and base. This check fails
 closed: anything it can't parse or read blocks the merge. No role may write the merge-ticket folder or
 set a project's auto_merge.
 """
@@ -534,9 +534,15 @@ def lead_merge_problem(command):
             return "name the pull request by its full URL: https://github.com/<owner>/<repo>/pull/<number>"
         if not sha or not SHA40.match(sha):
             return "add --match-head-commit <the 40-character head sha the gate printed>"
+        import signal
         from agent_factory import review_gate
-        problem = review_gate.check_ticket(f"{m.group(1)}/{m.group(2)}", int(m.group(3)), sha.lower())
-        return None if problem is None else problem
+        # Bound parsing and matching too. The host would allow the merge if the hook itself timed out.
+        signal.signal(signal.SIGALRM, lambda *_: block("merge ticket recheck deadline exceeded"))
+        signal.alarm(review_gate.RECHECK_SECONDS)
+        try:
+            return review_gate.check_ticket(f"{m.group(1)}/{m.group(2)}", int(m.group(3)), sha.lower())
+        finally:
+            signal.alarm(0)
     except Exception as exc:  # fail closed
         return "could not check the merge ticket (%s); the user merges this one" % (str(exc)[:120],)
 
