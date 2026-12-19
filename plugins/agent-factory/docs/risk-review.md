@@ -147,7 +147,7 @@ The full diff is always one link away.
 
 A category matches on changed paths (glob) or on added lines (regex). Path matches are the primary signal; content patterns catch protected code outside the expected folders. A category's `not_in_tests` list (global policy only) names path globs and `pattern#N` entries that don't fire on test files, as the global `low_eligible_add_only` globs define them. Critical patterns always fire.
 
-The floor checks quoted and literal names in Git diff headers, including old names on renames and copies. A control character (Unicode category Cc) or an undecodable quoted name triggers `control_character_path`. This sets a floor of at least high, rules out both forms of low-risk eligibility and requires at least standard size even for Markdown and `.claude/`. Whether GitHub ever sends a control character unquoted is unverified. The local gate recomputes the floor from the live PR diff and base policy and refuses any stored tier below it.
+The floor checks quoted and literal names in Git diff headers, including old names on renames and copies. A control character (Unicode category Cc) or an undecodable quoted name triggers `control_character_path`. Some undecodable names make the diff parser fail before the category can appear. Both outcomes block merging. The category sets a floor of at least high, rules out both forms of low-risk eligibility and requires at least standard size even for Markdown and `.claude/`. Whether GitHub ever sends a control character unquoted is unverified. The local gate recomputes the floor from the live PR diff and base policy and refuses any stored tier below it.
 
 ### Repository overrides
 
