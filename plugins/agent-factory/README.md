@@ -264,7 +264,7 @@ The plugin puts `agent-factory` on the Bash tool's PATH, so roles and your sessi
 
 - Cloud sessions (Claude Code on the web, routines) don't load plugins, so the factory runs only on your machine.
 - Roles run with your session's permissions and sandbox. The factory's guard hook adds a few blocks but grants nothing; approve or deny tool use as you normally would.
-- The factory stops at a pull request or a draft. It merges only its own pull requests that pass `review gate` (low tier by default; `project set auto_merge=off|low|medium` is yours to set), and never publishes or deploys.
+- The factory stops at a pull request or a draft. Only lead-eng may merge its own unprotected low-risk PR when `review gate` passes. Both the local and CI gates cap automatic merges at low, even with legacy `medium` settings. [Direct merge approval](docs/risk-review.md#global-floors-cannot-be-lowered) cannot be passed between agents. The factory never publishes or deploys.
 
 ## Update and uninstall
 

@@ -1002,7 +1002,7 @@ def build_parser():
                                                         "workflow:<path> or status:<context>); when given, only "
                                                         "these make CI green")
     y.add_argument("--wait-reason", help="one more reason to wait, such as a failed merge")
-    y.add_argument("--mode", help="AF_AUTO_MERGE: off, dry-run, low or medium (empty means dry-run)")
+    y.add_argument("--mode", help="AF_AUTO_MERGE: off, dry-run (default) or low. Legacy medium allows only low.")
     y.add_argument("--tripwire-cleared-at", help="AF_TRIPWIRE_CLEARED_AT: reverts before it don't count")
     y.add_argument("--merge-method", default="squash", choices=("squash", "merge", "rebase"))
     y.add_argument("--no-fix", action="store_true", help="record without pushing a fix")

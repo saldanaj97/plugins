@@ -965,12 +965,12 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
     recorded["audit"] = {"sampled": bool(sampled)}
 
     # The gate.
+    from .review_gate import _threads_resolved, merge_floor_reason
     reasons = out["reasons"]
-    allowed = {"off": (), "dry-run": ("low",), "low": ("low",), "medium": ("low", "medium")}[mode]
-    if not allowed:
+    if mode == "off":
         reasons.append("AF_AUTO_MERGE is off")
-    elif tier not in allowed:
-        reasons.append(f"risk `{tier}`: CI merges only {' and '.join(allowed)} (AF_AUTO_MERGE={mode})")
+    if reason := merge_floor_reason(recorded["risk"]):
+        reasons.append(reason)
     base = ((pr.get("base") or {}).get("ref") or "")
     default = ((pr.get("base") or {}).get("repo") or {}).get("default_branch")
     if not default or base != default:
@@ -1002,7 +1002,6 @@ def gate(repo, number, review_workflow, mode=None, exclude=(), not_validation=()
               and f["line"] in valid.get(f["path"], ())]
     posted = _post_findings(gh, repo, number, head, inline, dry_run)
     out["writes"] += posted["writes"]
-    from .review_gate import _threads_resolved
     try:
         unresolved = _threads_resolved(gh, repo, number)
     except (AFError, ValueError, AttributeError, TypeError) as e:

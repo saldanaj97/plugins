@@ -11,8 +11,9 @@ from unittest import mock
 from helpers import FactoryTestCase
 from test_guard import GuardTestCase
 from test_review_calibrate import stored
+from test_review_record import AUTH_DIFF, DOCS_DIFF, FakeGH, packet
 
-from agent_factory import lessons, paths, prs, projects, review, review_calibrate as rc, review_gate as rg
+from agent_factory import lessons, paths, prs, projects, review, review_calibrate as rc, review_ci, review_gate as rg
 from agent_factory.util import AFError, write_json
 
 SHA = "a" * 40
@@ -102,27 +103,40 @@ class GateTest(GateCase):
         stored(tier="medium")
         r = self.gate()
         self.assertFalse(r["allowed"])
-        self.assertTrue(any("tier medium needs the user's approval" in x for x in r["reasons"]))
+        self.assertIn("Juan", rg.format_gate(r))
+        self.assertNotIn("command", r)
 
-    def test_medium_allowed_by_project_setting(self):
+    def test_legacy_medium_setting_still_allows_only_low(self):
         projects.set_field(self.key, "auto_merge", "medium")
         stored(tier="medium")
+        r = self.gate()
+        self.assertEqual(r["allowed_tiers"], ["low"])
+        self.assertFalse(r["allowed"])
+        self.assertFalse(rg.ticket_file("o/r", 12).exists())
+        stored(tier="low")
         self.assertTrue(self.gate()["allowed"])
 
-    def test_medium_allowed_only_by_an_active_relaxation(self):
+    def test_even_an_accepted_relaxation_cannot_authorize_medium(self):
         stored(tier="medium")
         lid = lessons.add_lesson(f"{rc.RELAX_PREFIX} (medium): merge medium", why="evidence", scope="user",
                                  roles=("lead-eng",), source="inferred", loosens="skip-review")
         self.assertFalse(self.gate()["allowed"], "a proposed relaxation is not authority")
         lessons.accept(lid)
-        self.assertTrue(self.gate()["allowed"])
+        self.assertFalse(self.gate()["allowed"])
+        self.assertFalse(rg.ticket_file("o/r", 12).exists())
 
     def test_a_lesson_a_role_could_add_is_not_a_relaxation(self):
         stored(tier="medium")
         lessons.add_lesson(f"{rc.RELAX_PREFIX} (medium): merge medium", why="x", scope="user",
                            roles=("lead-eng",), source="stated")  # active, but loosens nothing
-        self.assertFalse(rg.medium_relaxed())
         self.assertFalse(self.gate()["allowed"])
+
+    def test_protected_or_missing_classification_never_gets_a_low_ticket(self):
+        for extra in ({"cats": ["review-policy"]}, {"floor": "high"}, {"heads": {}}):
+            with self.subTest(extra=extra):
+                stored(tier="low", **extra)
+                self.assertFalse(self.gate()["allowed"])
+                self.assertFalse(rg.ticket_file("o/r", 12).exists())
 
     def test_reverted_agent_merge_at_medium_trips(self):
         stored(repo="o/r", number=7, tier="medium", merge={"tier_at_merge": "medium", "by_agent": True},
@@ -427,15 +441,59 @@ class GateRevertTest(FactoryTestCase):
 
 
 
+class CIGateGH(FakeGH):
+    """An open same-repo PR, green CI, no tripwires or unresolved threads."""
+    def __call__(self, args, paginate=False):
+        path = args[0]
+        if path == "repos/o/r/pulls/12":
+            pr = json.loads(super().__call__(args))
+            pr["mergeable_state"] = "clean"
+            pr["head"]["repo"] = {"full_name": "o/r"}
+            pr["base"]["repo"] = {"default_branch": "main"}
+            return json.dumps(pr)
+        if path.startswith("repos/o/r/actions/runs?"):
+            return '{"workflow_runs": []}'
+        if path.startswith("repos/o/r/issues?labels="):
+            return "[]"
+        if path == "graphql":
+            return GateGH()(args)
+        return super().__call__(args, paginate=paginate)
+
+
+class CIGateTest(FactoryTestCase):
+    def test_legacy_medium_mode_merges_only_unprotected_low(self):
+        for diff, claimed, tier, action in ((DOCS_DIFF, "low", "low", "merge"),
+                                            (DOCS_DIFF, "medium", "medium", "none"),
+                                            (AUTH_DIFF, "low", "high", "none")):
+            with self.subTest(tier=tier):
+                p = packet()
+                p["risk"]["tier"] = claimed
+                write_json(self.tmp / "review.json", {"schema": 1, **p["pr"], "packet": p,
+                                                       "security": {"ran": True, "complete": True}})
+                r = review_ci.gate("o/r", 12, "review.yml", mode="medium", gh=CIGateGH(diff),
+                                   artifact=self.tmp, workdir=self.tmp)
+                self.assertEqual((r["tier"], r["action"]), (tier, action), r["reasons"])
+                self.assertEqual(f"label added: {review_ci.AUTO_LABEL}" in r["writes"], action == "merge")
+                if action == "none":
+                    self.assertIn("Juan", r["comment"])
+
+
 class TicketTest(GateCase):
     def ticket(self, head=SHA, expires="2026-12-20T00:15:00Z"):
+        stored(head=head)
         rg.tickets_dir().mkdir(parents=True, exist_ok=True)
-        write_json(rg.ticket_file("o/r", 12), {"repo": "o/r", "number": 12, "head_sha": head,
+        write_json(rg.ticket_file("o/r", 12), {"repo": "o/r", "number": 12, "head_sha": head, "tier": "low",
                                                "issued_at": "2026-12-20T00:00:00Z", "expires_at": expires})
 
     def test_matching_fresh_ticket(self):
         self.ticket()
         self.assertIsNone(rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
+
+    def test_same_head_reclassified_after_ticket(self):
+        stored(tier="low")
+        self.assertTrue(self.gate()["allowed"])
+        stored(tier="medium")
+        self.assertIsNotNone(rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
 
     def test_missing_other_head_expired_or_bad_sha(self):
         self.assertIn("no merge ticket", rg.check_ticket("o/r", 12, SHA, now="2026-12-20T00:05:00Z"))
@@ -458,11 +516,12 @@ class SyncAttributionTest(GateCase):
 
 
 class GuardMergeTest(GuardTestCase):
-    def ticket(self, head=SHA, minutes=10):
+    def ticket(self, head=SHA, minutes=10, tier="low"):
+        stored(head=head, tier=tier)
         exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes))
         d = self.data / "state" / "merge-tickets"
         d.mkdir(parents=True, exist_ok=True)
-        write_json(d / "o--r--12.json", {"repo": "o/r", "number": 12, "head_sha": head,
+        write_json(d / "o--r--12.json", {"repo": "o/r", "number": 12, "head_sha": head, "tier": tier,
                                        "expires_at": exp.strftime("%Y-%m-%dT%H:%M:%SZ")})
 
     def test_lead_merges_with_a_fresh_ticket(self):
@@ -472,6 +531,9 @@ class GuardMergeTest(GuardTestCase):
                 self.assertAllowed(self.bash("lead-eng", cmd))
 
     def test_lead_blocked_without_a_valid_ticket(self):
+        self.assertBlocked(self.bash("lead-eng", MERGE))
+        self.ticket(tier="medium")  # issued before the global floor changed
+        stored(tier="low")
         self.assertBlocked(self.bash("lead-eng", MERGE))
         self.ticket(head=OTHER)
         self.assertBlocked(self.bash("lead-eng", MERGE))

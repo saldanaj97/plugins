@@ -7,7 +7,7 @@
 # the tier rules, posts the sticky comment, label and inline findings with the workflow token, and decides:
 #   fix   - commit the review's one fix patch in a fresh clone and push it with the merge PAT; the push
 #           triggers a new review of the new head, which may not fix again;
-#   merge - merge with the merge PAT and --match-head-commit (AF_AUTO_MERGE low or medium only);
+#   merge - merge an unprotected low-risk PR with the merge PAT and --match-head-commit;
 #   none  - wait for a person (or a dry run said it would merge).
 # Nothing here polls or waits on another check: a CI workflow finishing triggers this workflow again.
 # On a shared self-hosted runner, every step works in fresh temp folders, never in the workspace an untrusted job
@@ -26,7 +26,7 @@ on:
         type: string
         default: '["self-hosted"]'
       auto_merge:
-        description: "AF_AUTO_MERGE: off, dry-run, low or medium. Empty means dry-run."
+        description: "AF_AUTO_MERGE: off, dry-run (default) or low. Legacy medium allows only low."
         type: string
         default: ""
       tripwire_cleared_at:
