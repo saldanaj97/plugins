@@ -16,8 +16,8 @@
 #   mini-runner.sh uninstall OWNER/REPO  remove this pool and, after the last pool, the weekly check
 #   mini-runner.sh status                all pools, halted runners, running runner VMs, and the image
 #
-# Append --pool image to install, run or uninstall for a separate mini-image runner with Rosetta,
-# nested Docker capabilities and a persistent cache. Example: mini-runner.sh install OWNER/REPO --pool image
+# Append --pool mac-mini-image to install, run or uninstall for a separate mac-mini-image runner with Rosetta,
+# nested Docker capabilities and a persistent cache. Example: mini-runner.sh install OWNER/REPO --pool mac-mini-image
 # AF_RUNNER_MIN_FREE_GIB sets its free-space floor at install or run (default 12, plus cache growth).
 #
 # The runner version is pinned in two places: RUNNER_VERSION below and the ARG in the Dockerfile. To bump it,
@@ -37,6 +37,7 @@ CPUS="${AF_RUNNER_CPUS:-4}"
 INSTALL_DIR="$HOME/.local/share/af-runner"
 LOGS="$HOME/Library/Logs/af-runner"
 AGENT_PREFIX="dev.agent-factory.runner"
+IMAGE_POOL="mac-mini-image"
 MIN_FREE_GIB="${AF_RUNNER_MIN_FREE_GIB:-12}"
 CACHE_GIB=10  # Worker image creates /af-cache/docker.ext4 with this capacity.
 FAST_SECS="${AF_RUNNER_FAST_SECS:-120}"   # a runner that exits sooner than this without a job is a fast exit
@@ -49,7 +50,8 @@ RELEASE_DAYS=14                           # `check` alerts when a newer release 
 die() { echo "mini-runner.sh: $*" >&2; exit 1; }
 log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
 check_repo() { [[ "${1:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "give OWNER/REPO"; }
-slug() { printf '%s' "$1" | tr '/' '-' | tr '[:upper:]' '[:lower:]'; }
+lowercase() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+slug() { lowercase "$1" | tr '/' '-'; }
 ensure_system() { container system status >/dev/null 2>&1 || container system start; }
 
 # A macOS notification, sent the way the Rex and background-session watchers send theirs (osascript, listed
@@ -74,17 +76,18 @@ select_pool() {
   key="$(slug "$1")"
   POOL_LABEL=mini
   AGENT="$AGENT_PREFIX.$key"
-  image_key="$(printf '%s' "${1/\//.}" | tr '[:upper:]' '[:lower:]')"
-  OTHER_AGENT="$AGENT_PREFIX-image.$image_key"
+  CHECK_AGENT="$AGENT_PREFIX-check.$key"
+  image_key="$(lowercase "${1/\//.}")"
+  OTHER_AGENT="$AGENT_PREFIX-$IMAGE_POOL.$image_key"
   LOG_KEY="$key"
   if (( $# == 1 )); then return; fi
-  [[ $# == 3 && $2 == --pool && $3 == image ]] || die "expected OWNER/REPO [--pool image]"
+  [[ $# == 3 && $2 == --pool && $3 == "$IMAGE_POOL" ]] || die "expected OWNER/REPO [--pool $IMAGE_POOL]"
   [[ "$MIN_FREE_GIB" =~ ^[1-9][0-9]{0,5}$ ]] || die "AF_RUNNER_MIN_FREE_GIB must be a positive integer (max 999999)"
-  POOL_LABEL=mini-image
+  POOL_LABEL="$IMAGE_POOL"
   AGENT="$OTHER_AGENT"
   OTHER_AGENT="$AGENT_PREFIX.$key"
-  LOG_KEY="image.$image_key"
-  CACHE="$HOME/.local/share/af-runner-cache/$image_key"
+  LOG_KEY="$POOL_LABEL.$image_key"
+  CACHE="$HOME/.local/share/af-runner-cache/$LOG_KEY"
 }
 
 # df reports KiB on the host volume. macOS stat reports allocated 512-byte blocks, even for a
@@ -112,7 +115,7 @@ wait_for_space() {
       reason="$free KiB free, need $need KiB including remaining cache growth"
     fi
     if (( pause == 0 )); then
-      notify "Mini image runner waiting for disk" "$1" "$reason"
+      notify "$IMAGE_POOL runner waiting for disk" "$1" "$reason"
       pause=300
     elif (( pause == 300 )); then pause=900
     else pause=3600
@@ -127,12 +130,12 @@ cmd_run() {
   local vm install_args="" flags=(--memory "$MEMORY" --cpus "$CPUS")
   halt_file="${LOGS:?}/$LOG_KEY.halted"
   mkdir -p "$LOGS"
-  if [[ "$POOL_LABEL" == mini-image ]]; then
+  if [[ "$POOL_LABEL" == "$IMAGE_POOL" ]]; then
     mkdir -p "$CACHE"
     exec 9>"$LOGS/$LOG_KEY.lock"
-    lockf -t 0 9 || die "image pool already running for $repo"
+    lockf -t 0 9 || die "$IMAGE_POOL pool already running for $repo"
     flags+=(--rosetta --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE --volume "$CACHE:/af-cache")
-    install_args=" --pool image"
+    install_args=" --pool $POOL_LABEL"
   fi
   rm -f -- "$halt_file"
   ensure_system
@@ -141,11 +144,11 @@ cmd_run() {
   # shellcheck disable=SC2064  # expanded now on purpose: $out is local and gone by the time the trap runs
   trap "rm -f -- '$out'" EXIT
   while :; do
-    if [[ "$POOL_LABEL" == mini-image ]]; then wait_for_space "$repo"; fi
+    if [[ "$POOL_LABEL" == "$IMAGE_POOL" ]]; then wait_for_space "$repo"; fi
     name="$POOL_LABEL-$(slug "$repo")-$(date +%s)"
     vm="$name"
     # A surviving VM after a loop crash must also exclude a second cache writer.
-    if [[ "$POOL_LABEL" == mini-image ]]; then vm="mini-$LOG_KEY"; fi
+    if [[ "$POOL_LABEL" == "$IMAGE_POOL" ]]; then vm="$LOG_KEY"; fi
     if ! jit="$(gh api -X POST "repos/$repo/actions/runners/generate-jitconfig" \
           -f name="$name" -F runner_group_id=1 -f work_folder=_work \
           -f 'labels[]=self-hosted' -f 'labels[]=Linux' -f 'labels[]=ARM64' -f "labels[]=$POOL_LABEL" \
@@ -272,7 +275,7 @@ cmd_check() {
   select_pool "$repo"
   log "check: bump the runner (docs/risk-review.md section 9), then reinstall each enabled pool"
   if [[ -f "$HOME/Library/LaunchAgents/$AGENT.plist" ]]; then log "mini-runner.sh install $repo"; fi
-  if [[ -f "$HOME/Library/LaunchAgents/$OTHER_AGENT.plist" ]]; then log "mini-runner.sh install $repo --pool image"; fi
+  if [[ -f "$HOME/Library/LaunchAgents/$OTHER_AGENT.plist" ]]; then log "mini-runner.sh install $repo --pool $IMAGE_POOL"; fi
   notify "Mini runner needs a version bump" "$repo" "$(head -n 1 <<< "$findings")"
   return 1
 }
@@ -289,15 +292,24 @@ load_agent() {
   launchctl bootstrap "gui/$(id -u)" "$plist"
 }
 
+# The weekly agent keeps its original name, so a-b/c and a/b-c share a slug. Never take over
+# another repository's check on install or remove it on uninstall.
+check_weekly_owner() {
+  local plist="$HOME/Library/LaunchAgents/$CHECK_AGENT.plist" owner
+  [[ -f "$plist" ]] || return 0
+  owner="$(plutil -extract ProgramArguments.3 raw -o - "$plist")" || die "cannot identify the repository in $plist"
+  [[ "$(lowercase "$owner")" == "$(lowercase "$1")" ]] || die "$CHECK_AGENT already belongs to $owner"
+}
+
 cmd_install() {
-  local repo="$1" label="$AGENT" plist check_label check_plist pool_args="" env_xml="" tmp
-  if [[ "$POOL_LABEL" == mini-image ]]; then
-    pool_args='<string>--pool</string><string>image</string>'
+  local repo="$1" label="$AGENT" plist check_plist pool_args="" env_xml="" tmp
+  check_weekly_owner "$repo"
+  if [[ "$POOL_LABEL" == "$IMAGE_POOL" ]]; then
+    pool_args="<string>--pool</string><string>$POOL_LABEL</string>"
     env_xml="<key>EnvironmentVariables</key><dict><key>AF_RUNNER_MIN_FREE_GIB</key><string>$MIN_FREE_GIB</string></dict>"
   fi
   plist="$HOME/Library/LaunchAgents/$label.plist"
-  check_label="$AGENT_PREFIX-check.$(slug "$repo")"
-  check_plist="$HOME/Library/LaunchAgents/$check_label.plist"
+  check_plist="$HOME/Library/LaunchAgents/$CHECK_AGENT.plist"
   mkdir -p "$INSTALL_DIR" "$LOGS" "$HOME/Library/LaunchAgents"
   if [[ "$HERE" != "$INSTALL_DIR" ]]; then
     cp "$HERE/Dockerfile" "$INSTALL_DIR/"
@@ -329,15 +341,15 @@ PLIST
   load_agent "$label" "$plist"
   log "installed $label; log: $LOGS/$LOG_KEY.log"
   # Adding the image pool leaves an existing weekly agent alone.
-  if [[ "$POOL_LABEL" == mini-image && -f "$check_plist" ]] &&
-     launchctl print "gui/$(id -u)/$check_label" >/dev/null 2>&1; then return; fi
+  if [[ "$POOL_LABEL" == "$IMAGE_POOL" && -f "$check_plist" ]] &&
+     launchctl print "gui/$(id -u)/$CHECK_AGENT" >/dev/null 2>&1; then return; fi
   # The weekly version check: Mondays at 09:00 local time (or on wake, if the Mac was asleep then).
   cat > "$check_plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>$check_label</string>
+  <key>Label</key><string>$CHECK_AGENT</string>
   <key>ProgramArguments</key>
   <array><string>/bin/bash</string><string>$INSTALL_DIR/mini-runner.sh</string><string>check</string><string>$repo</string></array>
   <key>StartCalendarInterval</key>
@@ -347,15 +359,16 @@ PLIST
 </dict>
 </plist>
 PLIST
-  load_agent "$check_label" "$check_plist"
-  log "installed $check_label (Mondays 09:00); log: $LOGS/$(slug "$repo")-check.log"
+  load_agent "$CHECK_AGENT" "$check_plist"
+  log "installed $CHECK_AGENT (Mondays 09:00); log: $LOGS/$(slug "$repo")-check.log"
   "$INSTALL_DIR/mini-runner.sh" check "$repo" || true
 }
 
 cmd_uninstall() {
-  local repo="$1" label labels=("$AGENT")
+  local label labels=("$AGENT")
+  check_weekly_owner "$1"
   if [[ ! -f "$HOME/Library/LaunchAgents/$OTHER_AGENT.plist" ]]; then
-    labels+=("$AGENT_PREFIX-check.$(slug "$repo")")
+    labels+=("$CHECK_AGENT")
   fi
   for label in "${labels[@]}"; do
     launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
@@ -374,7 +387,7 @@ cmd_status() {
     echo "HALTED $(basename "$f" .halted):"
     sed 's/^/  /' "$f"
   done
-  container list 2>/dev/null | grep -E '^(ID|mini-)' || true
+  container list 2>/dev/null | grep -E "^(ID|mini-|${IMAGE_POOL}[.])" || true
   container image list 2>/dev/null | grep -E '^(NAME|af-runner)' || true
 }
 
