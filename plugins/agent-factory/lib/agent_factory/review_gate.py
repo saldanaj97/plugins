@@ -20,8 +20,8 @@ What the gate requires, in order (the first failures are all reported, so one ru
    high finding, in the same repository.
 3. The PR is open, not a draft, and GitHub calls it mergeable without conflicts or blocked rules.
 4. The stored classification is for the current head and is not stale.
-5. Its tier is allowed: low, plus medium only when the project allows medium or the user accepted a
-   relaxation for the medium tier (`review relax --scope medium`, an active lesson).
+5. Its tier and floor are low and no protected category matched. Neither gate can authenticate chat
+   messages, so neither can authorize an automatic merge that requires Juan's direct approval.
 6. No critical or high concern in the packet.
 7. CI is green on the head (the same rule as low eligibility: something ran and passed).
 8. Every review thread is resolved.
@@ -77,25 +77,13 @@ def project_mode(project):
     return (mode if mode in MODES else "off"), data.get("auto_merge_set_at")
 
 
-def medium_relaxed():
-    """True when the user accepted a relaxation for the medium tier: an active user-scoped lesson that
-    loosens skip-review. Such a lesson starts proposed and only the user can make it active (lesson accept
-    and --by-user are blocked for factory roles), so a role can't grant itself medium by adding a lesson."""
-    from . import lessons
-    from .review_calibrate import RELAX_PREFIX
-    tag = f"{RELAX_PREFIX} (medium):"
-    return any(str(l.get("rule") or "").startswith(tag) and l.get("status") == "active"
-               and l.get("loosens") == "skip-review" and l.get("safety") and l.get("scope") == "user"
-               for l in lessons.list_lessons(all_projects=True))
-
-
-def allowed_tiers(project):
-    mode, _ = project_mode(project)
-    if mode == "off":
-        return ()
-    if mode == "medium" or medium_relaxed():
-        return ("low", "medium")
-    return ("low",)
+def merge_floor_reason(risk):
+    """Fixed across local tickets and CI, including legacy medium settings and accepted lessons."""
+    if risk.get("tier") == "low" and risk.get("floor") == "low" and risk.get("categories") == []:
+        return None
+    return ("Only unprotected low-risk PRs can merge automatically. An agent needs Juan's own message "
+            "typed in the merging agent's thread for this PR and head. The gate cannot verify it, "
+            "so Juan must merge manually.")
 
 
 def _after(stamp, since):
@@ -224,7 +212,7 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
     """Check every condition; write a ticket only when all pass. Never merges and never writes to GitHub.
     `fetch(root)` returns None on success or an error string (tests inject it)."""
     from . import prs, review
-    from .review_calibrate import audit_status
+    from .review_calibrate import audit_status, latest_entry
     gh = gh or review._default_gh
     repo, number, clean = parse_url(url)
     reasons = []
@@ -235,7 +223,7 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
     from .projects import project_for_repo_slug, slugify
     project = project_for_repo_slug(slugify(repo.replace("/", "-")))
     mode, since = project_mode(project)
-    tiers = allowed_tiers(project)
+    tiers = ("low",) if mode in ("low", "medium") else ()
     out.update(project=project, mode=mode, allowed_tiers=list(tiers))
     if not tiers:
         reasons.append("auto-merge is off for this project (`project set auto_merge`)")
@@ -273,11 +261,14 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
             reasons.append(f"the stored classification is for {str(doc.get('latest'))[:12]}, "
                            f"not the current head {head[:12]}")
         else:
-            entry = (doc.get("heads") or {}).get(doc["latest"])
-    tier = ((entry or {}).get("risk") or {}).get("tier")
+            entry = latest_entry(doc)
+            if not entry:
+                reasons.append("missing classification for the current head: classify and record it first")
+    risk = (entry or {}).get("risk") or {}
+    tier = risk.get("tier")
     out["tier"] = tier
-    if entry and tier not in tiers:
-        reasons.append(f"tier {tier} needs the user's approval (agents may merge: {', '.join(tiers) or 'nothing'})")
+    if entry and (reason := merge_floor_reason(risk)):
+        reasons.append(reason)
     concerns = [c for c in ((entry or {}).get("concerns") or []) if c.get("severity") in ("critical", "high")]
     if concerns:
         reasons.append(f"{len(concerns)} critical or high concern(s) in the packet")
@@ -342,7 +333,15 @@ def check_ticket(repo, number, head_sha, now=None):
     at = parse_iso(now) if now else datetime.datetime.now(datetime.timezone.utc)
     if exp is None or at is None or at >= exp:
         return "the merge ticket expired: run the gate again"
-    return None
+    # An older gate could issue medium tickets. Even a valid low ticket can outlive a reclassification.
+    if t.get("tier") != "low":
+        return "the merge ticket must be low risk"
+    from . import review
+    from .review_calibrate import latest_entry
+    doc = read_json(review.store_file(repo, number), None)
+    if not isinstance(doc, dict) or doc.get("stale") or doc.get("latest") != head_sha.lower():
+        return "no current classification for the ticketed head: run the gate again"
+    return merge_floor_reason((latest_entry(doc) or {}).get("risk") or {})
 
 
 def format_gate(r) -> str:
