@@ -779,7 +779,7 @@ def relax(scope, rule, why=None, now=None) -> dict:
     rule = " ".join((rule or "").split())
     if not scope or not rule:
         raise AFError("give --scope and --rule")
-    global_cats = set(rp.load_global()["categories"])
+    global_cats = set(rp.load_global()["categories"]) | {rp.CONTROL_CHARACTER_PATH}
     if scope in global_cats:
         raise AFError(f"{scope} is a global floor category; global floors are never lowered")
     tag = f"{RELAX_PREFIX} ({scope}):"

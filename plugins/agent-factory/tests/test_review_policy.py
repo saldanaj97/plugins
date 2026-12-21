@@ -1,5 +1,7 @@
 import json
 import subprocess
+import tempfile
+from pathlib import Path
 
 from helpers import FactoryTestCase
 
@@ -17,6 +19,30 @@ def diff_for(path, added=(), removed=0, new=False):
     lines += ["-old" for _ in range(removed)]
     lines += ["+" + a for a in added]
     return "\n".join(lines) + "\n"
+
+
+def git_diff_for_paths(tmp, name, new_name=None, copy=False, quote=True, content="hello\n"):
+    """Use Git's own path quoting, including the tab after a filename containing spaces."""
+    root = Path(tempfile.mkdtemp(dir=tmp))
+
+    def git(*args):
+        return subprocess.run(["git", "-c", f"core.quotePath={str(quote).lower()}", "-c", "diff.mnemonicPrefix=false",
+                               "-c", "diff.noPrefix=false", *args], cwd=root, capture_output=True, check=True).stdout.decode("utf-8")
+
+    git("init", "-q")
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text(content)
+    git("add", "--", name)
+    if new_name is None:
+        return git("diff", "--cached")
+    tree = git("write-tree").strip()
+    (root / new_name).parent.mkdir(parents=True, exist_ok=True)
+    if copy:
+        (root / new_name).write_bytes((root / name).read_bytes())
+        git("add", "--", new_name)
+    else:
+        git("mv", "--", name, new_name)
+    return git("diff", "--cached", "-M", "--find-copies-harder", tree)
 
 
 def policy(repo=None):
@@ -43,6 +69,58 @@ class GlobTest(FactoryTestCase):
 
 
 class FloorTest(FactoryTestCase):
+    def test_git_path_controls_raise_only_and_preserve_ordinary_names(self):
+        merged, _ = policy()
+        for old, new, copy in (("auth/a\nb.ts", None, False), ("docs/x\ny/z.png", None, False),
+                               ("tests/a\nb.py", None, False), ("package.json\n", None, False),
+                               ("x\ty.md", "clean.md", False), ("ok.md", "a\u0085b.md", False),
+                               ("old\nname.ts", "new.ts", True)):
+            with self.subTest(old=old, new=new):
+                diff = git_diff_for_paths(self.tmp, old, new, copy)
+                if new:
+                    self.assertIn("copy from " if copy else "rename from ", diff)
+                report = rp.floor(diff, merged)
+                self.assertEqual(report["floor"], "high")
+                self.assertFalse(report["low_eligible"])
+                self.assertFalse(report["low_code_eligible"])
+                category = next(c for c in report["categories"] if c["id"] == "control_character_path")
+                self.assertIn(repr(new if old == "ok.md" else old), category["evidence"][0]["file"])
+                self.assertIn("control_character_path", review.format_floor(review.floor_report(diff)))
+        raw = git_diff_for_paths(self.tmp, "raw\u0085name.md", quote=False)
+        self.assertEqual(rp.floor(raw, merged)["floor"], "high")
+        for name in ("some file", "café", "测试", "😀", 'a"b', "a\\b"):
+            for new in (None, "clean.ts"):
+                with self.subTest(name=name, new=new):
+                    diff = git_diff_for_paths(self.tmp, f"src/{name}.ts", new)
+                    report = rp.floor(diff, merged)
+                    self.assertEqual((report["floor"], report["low_eligible"], report["low_code_eligible"]),
+                                     ("low", False, True))
+
+    def test_literal_separators_in_git_headers(self):
+        for name, expected in (("a\x85b.md", "high"), ('a\u2028"b.md', "low"), ("a\\\u2029b.md", "low"),
+                               ("a\u2028b\x80c.md", "high"), ('a\u2029"b\x85c.md', "high")):
+            with self.subTest(name=name):
+                diff = git_diff_for_paths(self.tmp, name, quote=False)
+                report = review.floor_report(diff)
+                self.assertEqual(report["floor"], expected)
+                self.assertEqual(report["min_size"], "standard" if expected == "high" else "small")
+
+    def test_control_path_headers_planned_paths_and_critical_floor(self):
+        merged, _ = policy()
+        for header in (r'diff --git "a/x\nz" b/ok', r'diff --git a/ok "b/x\tz"',
+                       r'--- "a/x\nz"', r'+++ "b/x\nz"', r'rename from "x\tz"', r'rename to "x\rz"',
+                       r'copy from "x\177z"', r'copy to "x\302\205z"', r'copy to "x\377z"'):
+            with self.subTest(header=header):
+                diff = header if header.startswith("diff ") else "diff --git a/ok b/ok\n" + header
+                self.assertEqual(rp.floor(diff, merged)["floor"], "high")
+        for key in ("path", "old_path"):
+            row = rp.planned_files(["src/main.py"])[0]
+            row[key] = "src/\x00a.py"
+            self.assertEqual(rp.floor_files([row], merged)["floor"], "high")
+        diff = git_diff_for_paths(self.tmp, "x\ny.md").replace("+hello", "+DROP TABLE example")
+        self.assertEqual(rp.floor(diff, merged)["floor"], "critical")
+
+
     def test_docs_only_change_is_low(self):
         p, _ = policy()
         r = rp.floor(diff_for("docs/guide.md", ["Some words."]), p)
@@ -211,6 +289,26 @@ class NotInTestsTest(FactoryTestCase):
 
 
 class RepoPolicyTest(FactoryTestCase):
+    def test_required_checks_are_strict_and_repo_only(self):
+        rule = {"check": "workflow:.github/workflows/check.yaml", "paths": ["app/**"]}
+        invalid = [None, "Build", {"check": "Build"}, dict(rule, extra=True),
+                   dict(rule, check=" "), dict(rule, check=1)]
+        invalid += [dict(rule, check=check) for check in
+                    ("Build", "app:builder", "status:external", "workflow:check.yml", "workflow:.github/workflows/.yml",
+                     "workflow:.github/workflows/sub/x.yml", "workflow:.github/workflows/check.yml@refs/heads/main")]
+        invalid += [dict(rule, paths=paths) for paths in
+                    ([], "app/**", [None], [" "], ["/app"], ["app/./x"], ["../app"], ["app/.."], ["[z-a]"])]
+        for bad in invalid:
+            with self.subTest(entry=bad), self.assertRaisesRegex(AFError, r"policy.json: required_checks\[1\]"):
+                rp.parse_policy(json.dumps({"required_checks": [rule, bad]}), "policy.json")
+        with self.assertRaisesRegex(AFError, r"policy.json: required_checks\[0\]"):
+            rp.parse_policy('{"required_checks":[{"check":"workflow:.github/workflows/x.yml",'
+                            '"paths":["app"],"paths":["docs"]}]}', "policy.json")
+        path = self.tmp / "global.json"
+        path.write_text('{"categories": {}, "required_checks": []}')
+        with self.assertRaisesRegex(AFError, "global.json.*required_checks"):
+            rp.load_global(path)
+
     def test_repo_policy_can_add_a_category_and_raise_a_floor(self):
         repo = {"categories": {
             "orders": {"floor": "critical", "paths": ["**/orders/**"], "patterns": ["\\bplace_order\\b"]},

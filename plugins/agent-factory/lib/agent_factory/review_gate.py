@@ -15,15 +15,15 @@ could not be seen. Nothing but the chief's `review sync` refreshed these records
 
 What the gate requires, in order (the first failures are all reported, so one run shows every reason):
 1. The PR is the factory's own: `prs track` recorded it.
-2. Auto-merge is allowed for the project (`project set auto_merge=off|low|medium`, default low), and no
+2. Auto-merge is allowed for the project (`project set auto_merge=off|low`, default low), and no
    tripwire fired since the user last set it: a revert of a low-tier merge, or an audit that found a
    high finding, in the same repository.
 3. The PR is open, not a draft, and GitHub calls it mergeable without conflicts or blocked rules.
-4. The stored classification is for the current head and is not stale.
+4. The stored classification covers this head and base ref and meets the current floor.
 5. Its tier and floor are low and no protected category matched. Neither gate can authenticate chat
    messages, so neither can authorize an automatic merge that requires Juan's direct approval.
 6. No critical or high concern in the packet.
-7. CI is green on the head (the same rule as low eligibility: something ran and passed).
+7. CI is green on the head and every check required by the base policy for the changed paths passed.
 8. Every review thread is resolved.
 9. The PR is not waiting on its 10% audit: only the main session records audits.
 
@@ -35,11 +35,13 @@ import json
 import os
 import re
 import subprocess
+from time import monotonic
 
-from . import paths
-from .util import AFError, locked, now_iso, parse_iso, read_json, write_json
+from . import paths, review_checks, review_policy
+from .util import AFError, atomic_write, locked, now_iso, parse_iso, read_json, write_json
 
 TICKET_TTL_SECONDS = 15 * 60
+RECHECK_SECONDS = 7  # leave room for the rest of the 10-second guard hook
 MODES = ("off", "low", "medium")
 DEFAULT_MODE = "low"
 MERGEABLE = ("clean", "has_hooks")
@@ -208,6 +210,10 @@ def _refresh(repo, gh, now_stamp, fetch):
     return reasons
 
 
+def _requirements(text, where):
+    return review_policy.parse_policy(text, where).get("required_checks", []) if text is not None else []
+
+
 def gate(url, gh=None, now=None, fetch=None) -> dict:
     """Check every condition; write a ticket only when all pass. Never merges and never writes to GitHub.
     `fetch(root)` returns None on success or an error string (tests inject it)."""
@@ -215,6 +221,7 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
     from .review_calibrate import audit_status, latest_entry
     gh = gh or review._default_gh
     repo, number, clean = parse_url(url)
+    ticket_file(repo, number).unlink(missing_ok=True)  # a denied or interrupted gate revokes the old ticket
     reasons = []
     out = {"repo": repo, "number": number, "url": clean, "allowed": False, "reasons": reasons}
 
@@ -236,16 +243,17 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
 
     try:
         pr = json.loads(gh([f"repos/{repo}/pulls/{number}"]))
-    except (AFError, ValueError) as e:
+        head = ((pr.get("head") or {}).get("sha") or "").lower()
+        ms = (pr.get("mergeable_state") or "unknown").lower()
+        base = (pr.get("base") or {}).get("ref")
+    except (AFError, ValueError, AttributeError, TypeError) as e:
         reasons.append(f"could not read the pull request from GitHub: {str(e)[:150]}")
         return out
-    head = ((pr.get("head") or {}).get("sha") or "").lower()
     out["head_sha"] = head
     if pr.get("state") != "open" or pr.get("merged"):
         reasons.append(f"the pull request is {'merged' if pr.get('merged') else pr.get('state')}, not open")
     if pr.get("draft"):
         reasons.append("the pull request is a draft")
-    ms = (pr.get("mergeable_state") or "unknown").lower()
     if ms not in MERGEABLE:
         reasons.append(f"GitHub's merge state is {ms!r}, not clean (conflicts, blocked rules, failing or "
                        "pending checks, or not computed yet: run the gate again in a minute)")
@@ -264,6 +272,11 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
             entry = latest_entry(doc)
             if not entry:
                 reasons.append("missing classification for the current head: classify and record it first")
+            else:
+                classified_base = (entry.get("pr") or {}).get("base")
+                if not classified_base or classified_base != base:
+                    reasons.append(f"classified against base {classified_base or '?'}, not {base}: "
+                                   "classify and record it again")
     risk = (entry or {}).get("risk") or {}
     tier = risk.get("tier")
     out["tier"] = tier
@@ -277,7 +290,24 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
                        "(`review audit --pr`), then the gate can pass")
 
     if head and SHA_RE.match(head):
-        if not review.ci_green(gh, repo, head):
+        try:
+            diff, text, where, info = review.pr_source(clean, gh=gh)
+            if (info["head_sha"] or "").lower() != head or info["base"] != base:
+                raise AFError("the PR head or base changed while reading the review policy")
+            base_sha = info["base_sha"]
+            report = review.floor_report(diff, text, where)
+            if tier in review_policy.TIERS and review_policy.rank(tier) < review_policy.rank(report["floor"]):
+                categories = ", ".join(c["id"] for c in report["categories"])
+                reasons.append(f"classified {tier}, but the current floor is {report['floor']} ({categories}): "
+                               "classify and record it again")
+            reasons += review_checks.block_reasons(gh, repo, number, pr, base_sha, head, _requirements(text, where))
+        except review_checks.READ_ERRORS as e:
+            reasons.append(f"could not verify the current floor and required checks: {e}")
+        try:
+            green = review.ci_green(gh, repo, head)
+        except (AttributeError, TypeError, ValueError):
+            green = False  # malformed run or count
+        if not green:
             reasons.append("CI is not green on the head (nothing ran and passed, or a check failed or is pending)")
         try:
             open_threads = _threads_resolved(gh, repo, number)
@@ -302,17 +332,23 @@ def gate(url, gh=None, now=None, fetch=None) -> dict:
     stamp = now or now_iso()
     issued = parse_iso(stamp) or datetime.datetime.now(datetime.timezone.utc)
     expires = (issued + datetime.timedelta(seconds=TICKET_TTL_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    ticket = {"repo": repo.lower(), "number": number, "head_sha": head, "tier": tier,
-              "issued_at": stamp, "expires_at": expires}
+    ticket = {"repo": repo.lower(), "number": number, "head_sha": head, "base": base, "base_sha": base_sha,
+              "tier": tier, "issued_at": stamp, "expires_at": expires}
     paths.ensure_layout()
     with locked(paths.lock_file()):
         tickets_dir().mkdir(parents=True, exist_ok=True)
-        write_json(ticket_file(repo, number), ticket)
         f = review.store_file(repo, number)
-        d = read_json(f, None)
-        if isinstance(d, dict):
-            d["agent_merge"] = {"head_sha": head, "tier": tier, "ticket_at": stamp}
-            write_json(f, d)
+        previous = f.read_text(encoding="utf-8")
+        d = json.loads(previous)
+        d["agent_merge"] = {"head_sha": head, "tier": tier, "ticket_at": stamp}
+        write_json(f, d)
+        target = ticket_file(repo, number)
+        try:
+            write_json(target, ticket)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            atomic_write(f, previous)
+            raise
     out.update(allowed=True, ticket=ticket,
                command=f"gh pr merge {clean} --match-head-commit {head} {method}")
     return out
@@ -336,12 +372,60 @@ def check_ticket(repo, number, head_sha, now=None):
     # An older gate could issue medium tickets. Even a valid low ticket can outlive a reclassification.
     if t.get("tier") != "low":
         return "the merge ticket must be low risk"
-    from . import review
+    if not isinstance(t.get("base"), str) or not t["base"].strip():
+        return "the merge ticket has no base: run the gate again"
+
+    if not isinstance(t.get("base_sha"), str) or not SHA_RE.fullmatch(t["base_sha"].lower()):
+        return "the merge ticket has no valid base SHA: run the gate again"
+
+    # All gh calls share one deadline, including pagination. Also check after the last response.
+    from . import prs, review
     from .review_calibrate import latest_entry
-    doc = read_json(review.store_file(repo, number), None)
-    if not isinstance(doc, dict) or doc.get("stale") or doc.get("latest") != head_sha.lower():
-        return "no current classification for the ticketed head: run the gate again"
-    return merge_floor_reason((latest_entry(doc) or {}).get("risk") or {})
+    deadline = monotonic() + RECHECK_SECONDS
+
+    def classification_problem():
+        doc = read_json(review.store_file(repo, number), None)
+        if not isinstance(doc, dict) or doc.get("stale") or doc.get("latest") != head_sha.lower():
+            return "no current classification for the ticketed head: run the gate again"
+        entry = latest_entry(doc) or {}
+        if (entry.get("pr") or {}).get("base") != t["base"]:
+            return "the classification is for another base: run the gate again"
+        return merge_floor_reason(entry.get("risk") or {})
+
+    if reason := classification_problem():
+        return reason
+
+    def remaining():
+        seconds = deadline - monotonic()
+        if seconds <= 0:
+            raise AFError("merge ticket recheck deadline exceeded")
+        return seconds
+
+    def gh(args, paginate=False):
+        return prs._gh(args, paginate=paginate, timeout=remaining())
+
+    try:
+        pr = json.loads(gh([f"repos/{repo}/pulls/{number}"]))
+        if pr["head"]["sha"].lower() != head_sha.lower() or pr["base"]["ref"] != t["base"]:
+            return "the PR head or base changed: run the gate again"
+        text, where, base_sha = review.base_policy(gh, repo, t["base"])
+        requirements = _requirements(text, where)
+        if requirements and base_sha != t["base_sha"]:
+            return "the base branch moved: run the gate again"
+        reasons = review_checks.block_reasons(gh, repo, number, pr, base_sha, head_sha.lower(), requirements)
+        if reasons:
+            return "; ".join(reasons)
+        if not now and datetime.datetime.now(datetime.timezone.utc) >= exp:
+            return "the merge ticket expired during recheck: run the gate again"
+        if read_json(ticket_file(repo, number), None) != t:
+            return "the merge ticket was revoked or replaced: run the gate again"
+        # Classification can change during the live checks without replacing the ticket.
+        if reason := classification_problem():
+            return reason
+        remaining()
+    except review_checks.READ_ERRORS as e:
+        return f"could not recheck the merge ticket: {e}"
+    return None
 
 
 def format_gate(r) -> str:

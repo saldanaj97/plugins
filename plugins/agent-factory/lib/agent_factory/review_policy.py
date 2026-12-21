@@ -2,13 +2,14 @@
 
 The global policy ships with the plugin (policy/review-policy.default.json). A repository may add
 .agents/review-policy.json; it can add categories, add paths and patterns, raise a floor and add
-low_eligible paths, never lower a floor. `floor()` reads a unified diff and returns the lowest tier
-any judge may give the change, the categories that set it, and a prior for the judge.
+low_eligible paths or require checks by path, never lower a floor. `floor()` reads a unified diff and
+returns the lowest tier any judge may give the change, the categories that set it, and a prior for the judge.
 
 Evidence names files, lines and pattern indexes only, never the matched text, so a leaked secret
 is not copied into the packet. Standard library only."""
 from __future__ import annotations
 
+import codecs
 import json
 import re
 from pathlib import Path
@@ -17,8 +18,10 @@ from .util import AFError
 
 TIERS = ("low", "medium", "high", "critical")
 GLOBAL_VERSION = 1
+CONTROL_CHARACTER_PATH = "control_character_path"
 REPO_POLICY_PATH = ".agents/review-policy.json"
-TOP_KEYS = {"version", "note", "categories", "low_eligible", "low_eligible_add_only", "low_limits"}
+TOP_KEYS = {"version", "note", "categories", "low_eligible", "low_eligible_add_only", "low_limits",
+            "required_checks"}
 LIST_KEYS = ("low_eligible", "low_eligible_add_only")
 CAT_KEYS = {"label", "floor", "paths", "patterns", "critical_patterns", "not_in_tests", "note"}
 PATTERN_REF = re.compile(r"^pattern#(\d+)$")
@@ -45,9 +48,47 @@ def higher(a, b):
 
 # ------------------------------------------------------------------ loading and merging
 
+class _PolicyObject(dict):
+    """Keep duplicate keys visible until we know which required_checks entry to name."""
+
+    def __init__(self, pairs):
+        super().__init__()
+        self.duplicates = set()
+        for key, value in pairs:
+            if key in self:
+                self.duplicates.add(key)
+            self[key] = value
+
+
+def _check_requirements(doc, where):
+    if "required_checks" in doc.duplicates:
+        raise AFError(f"{where}: duplicate required_checks key")
+    entries = doc.get("required_checks", [])
+    if not isinstance(entries, list):
+        raise AFError(f"{where}: required_checks must be a list")
+    for i, entry in enumerate(entries):
+        label = f"{where}: required_checks[{i}]"
+        if not isinstance(entry, dict) or set(entry) != {"check", "paths"} or entry.duplicates:
+            raise AFError(f"{label} must contain exactly one check and one paths key")
+        if not isinstance(entry["check"], str) or not re.fullmatch(
+                r"workflow:\.github/workflows/[^/\r\n]+\.ya?ml", entry["check"]):
+            raise AFError(f"{label}.check must name workflow:.github/workflows/<file>.yml or .yaml")
+        if not isinstance(entry["paths"], list) or not entry["paths"]:
+            raise AFError(f"{label}.paths must be a non-empty list")
+        for j, path in enumerate(entry["paths"]):
+            if (not isinstance(path, str) or not path.strip() or path.startswith("/")
+                    or {".", ".."}.intersection(path.split("/"))):
+                raise AFError(f"{label}.paths[{j}] must be a non-blank relative pattern without . or .. segments")
+            try:
+                glob_regex(path)
+            except re.error as e:
+                raise AFError(f"{label}.paths[{j}] is an invalid glob: {e}") from e
+
+
 def _check(doc, where):
     if not isinstance(doc, dict):
         raise AFError(f"{where}: the policy must be a JSON object")
+    _check_requirements(doc, where)
     extra = set(doc) - TOP_KEYS
     if extra:
         raise AFError(f"{where}: unknown keys {sorted(extra)}; allowed: {sorted(TOP_KEYS)}")
@@ -107,8 +148,8 @@ def _check(doc, where):
 
 def parse_policy(text, where) -> dict:
     try:
-        doc = json.loads(text)
-    except ValueError as e:
+        doc = json.loads(text, object_pairs_hook=_PolicyObject)
+    except (ValueError, RecursionError) as e:
         raise AFError(f"{where}: not valid JSON: {e}")
     return _check(doc, where)
 
@@ -116,6 +157,8 @@ def parse_policy(text, where) -> dict:
 def load_global(path=None) -> dict:
     p = Path(path) if path else default_policy_path()
     doc = parse_policy(p.read_text(encoding="utf-8"), str(p))
+    if "required_checks" in doc:
+        raise AFError(f"{p}: only a repository policy may set required_checks")
     for cid, c in doc["categories"].items():
         if "floor" not in c:
             raise AFError(f"{p}: global category {cid} needs a floor")
@@ -163,7 +206,7 @@ def merge(global_doc, repo_doc=None):
         for k in LIST_KEYS:
             low[k] += [x for x in repo_doc.get(k, []) if x not in low[k]]
     return ({"version": global_doc.get("version", GLOBAL_VERSION), "categories": cats, "test_paths": test_paths,
-             "low_limits": limits, **low}, warnings)
+             "low_limits": limits, "required_checks": (repo_doc or {}).get("required_checks", []), **low}, warnings)
 
 
 # ------------------------------------------------------------------ globs
@@ -293,6 +336,43 @@ def parse_diff(text):
 
 # ------------------------------------------------------------------ floor
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_QUOTED_PATH = re.compile(r'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*"')
+
+
+def _control_paths(text):
+    """Inspect only Git path headers, independently of the line splitting used to score hunks."""
+    names = set()
+    in_header = False
+    for line in (text or "").split("\n"):
+        if line.startswith("diff --git "):
+            in_header = True
+        elif line.startswith("@@ "):
+            in_header = False
+        if not in_header:
+            continue
+        if line.startswith(("--- ", "+++ ")):
+            paths = line[4:].removesuffix("\t")
+        elif line.startswith(("diff --git ", "rename from ", "rename to ", "copy from ", "copy to ")):
+            paths = line.split(" ", 2)[2]
+        else:
+            continue
+        if _CONTROL.search(paths):
+            names.add(paths)
+        for token in re.findall(r'"(?:[^"\\]|\\.)*(?:"|\\?$)', paths):
+            if not _QUOTED_PATH.fullmatch(token):
+                names.add(token)
+                continue
+            try:
+                name = codecs.escape_decode(token[1:-1].encode("utf-8"))[0].decode("utf-8")
+            except UnicodeError:
+                names.add(token)
+                continue
+            if _CONTROL.search(name):
+                names.add(name[2:] if line.startswith(("diff ", "--- ", "+++ ")) and name[1:2] == "/" else name)
+    return names
+
+
 def _compiled(patterns):
     return [re.compile(p, re.IGNORECASE) for p in patterns]
 
@@ -305,7 +385,7 @@ def floor(diff_text, policy, max_evidence=MAX_EVIDENCE):
         # Fail closed: text that isn't a git diff (plain diff -u, an error page) must not read as "no change".
         raise AFError("the diff has content but no git file headers (diff --git); use git diff or the --base/--pr "
                       "options")
-    return floor_files(files, policy, max_evidence)
+    return floor_files(files, policy, max_evidence, control_paths=_control_paths(diff_text))
 
 
 PLANNED_PROBE = "_planned_"
@@ -347,10 +427,17 @@ def planned_files(paths):
     return out
 
 
-def floor_files(files, policy, max_evidence=MAX_EVIDENCE):
+def floor_files(files, policy, max_evidence=MAX_EVIDENCE, *, control_paths=()):
     """The floor for files already parsed (parse_diff or planned_files)."""
     cats_out = []
     result = "low"
+    controls = set(control_paths)
+    controls.update(p for f in files for p in (f["path"], f.get("old_path")) if p and _CONTROL.search(p))
+    if controls:
+        result = "high"
+        evidence = [{"file": repr(p), "match": "path", "pattern": "control character"} for p in sorted(controls)]
+        cats_out.append({"id": CONTROL_CHARACTER_PATH, "label": "Control character in file path",
+                         "floor": "high", "evidence": evidence[:max_evidence], "evidence_count": len(controls)})
     test_globs = policy.get("test_paths", [])
     for cid, c in policy["categories"].items():
         evidence = []
@@ -401,7 +488,7 @@ def floor_files(files, policy, max_evidence=MAX_EVIDENCE):
         return not f["binary"]
 
     changed = additions + deletions
-    low_eligible = bool(files) and not never and all(eligible(f) for f in files)
+    low_eligible = bool(files) and not controls and not never and all(eligible(f) for f in files)
     low_code_eligible = bool(lim) and bool(files) and not never and result == "low" \
         and all(eligible(f) or code_ok(f) for f in files) \
         and changed <= lim["max_lines"] and len(files) <= lim["max_files"]
